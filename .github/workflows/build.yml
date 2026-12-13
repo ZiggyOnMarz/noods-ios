@@ -123,6 +123,15 @@
 # - Widescreen Cheat Mode: when the game zooms into a snapshot of the wide 3D
 #   using 3D (like the start of a wild battle), the snapshot fills the full
 #   width at its proper shape, instead of squeezed into the middle.
+# - Widescreen Cheat Mode: 3D a game draws right in front of the camera with
+#   the world's own view (like a speech bubble and its tail opening up) keeps
+#   its normal shape, so it lines up with the text box drawn over it.
+# - Auto Swap Screens: watches twice as long after a press (for a menu that
+#   takes a moment to open, like the X menu the first time), the top screen
+#   dimming after a press means the action went to the bottom even if
+#   something else shows up on the top with it, and a big jump in brightness
+#   in one frame (like a bright menu over a dark screen) no longer counts as
+#   a fade.
 # - Widescreen Debug Info (temporary, off by default): when 3D pops up while
 #   the camera is still (like a speech bubble opening), shows up to three
 #   lines about how it is drawn, to work out how a game draws it. It goes away
@@ -387,7 +396,7 @@ jobs:
                int winWidth = 0, winHeight = 0;
                int minWidth = 0, minHeight = 0;
           diff --git a/src/gpu.cpp b/src/gpu.cpp
-          index f025844..3032d43 100644
+          index f025844..244ef1a 100644
           --- a/src/gpu.cpp
           +++ b/src/gpu.cpp
           @@ -17,8 +17,11 @@
@@ -498,7 +507,7 @@ jobs:
            uint16_t Gpu::rgb6ToRgb5(uint32_t color) {
                // Convert an RGB6 value to an RGB5 value
                uint8_t r = ((color >> 0) & 0x3F) / 2;
-          @@ -92,31 +173,124 @@ uint16_t Gpu::rgb6ToRgb5(uint32_t color) {
+          @@ -92,31 +173,128 @@ uint16_t Gpu::rgb6ToRgb5(uint32_t color) {
                return BIT(15) | (b << 10) | (g << 5) | r;
            }
            
@@ -595,11 +604,15 @@ jobs:
           +
           +            // Measure how much of the screen changed in a fade (like dimming it, or fading it to or from black or
           +            // white): the most changed pixels that fit the same fade amount, give or take 1/32, away from no change
-          +            // A change to plain white fits any fade toward white, so it doesn't count as one (it's often a menu)
+          +            // A change to plain white fits any fade toward white, so it doesn't count as one (it's often a menu), and
+          +            // neither does a jump of 3 times or more in one frame (like a bright menu coming up over a dark screen,
+          +            // which fits a jump that big from every dark pixel; a fade steps up much less at a time)
           +            int fade = 0, direction = 0;
           +            for (int white = 0; white < 2; white++) {
           +                int *bins = white ? whitened : scaled;
           +                bins[31] = bins[32] = bins[33] = 0; // too close to no change
+          +                for (int bin = 96; bin < 128; bin++)
+          +                    bins[bin] = 0;
           +                for (int bin = white ? 3 : 1; bin < 127; bin++) { // From 1, so going to black at once counts
           +                    int count = bins[bin - 1] + bins[bin] + bins[bin + 1];
           +                    if (count > fade) {
@@ -639,7 +652,7 @@ jobs:
                }
                else if (core->gbaMode) {
                    int offset = (powCnt1 & BIT(15)) ? 0 : (256 * 192); // Display swap
-          @@ -126,87 +300,149 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
+          @@ -126,87 +304,149 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
                    // The DS draws the GBA screen by capturing it to alternating VRAM blocks and then displaying that
                    // While not used officially, it's possible to copy images into VRAM before entering GBA mode to use as a border
                    // Output the GBA frame, centered, with the current VRAM border around it
@@ -845,7 +858,7 @@ jobs:
                        uint8_t r = (((prev[i] >> 0) & 0xFF) + ((out[i] >> 0) & 0xFF)) >> 1;
                        uint8_t g = (((prev[i] >> 8) & 0xFF) + ((out[i] >> 8) & 0xFF)) >> 1;
                        uint8_t b = (((prev[i] >> 16) & 0xFF) + ((out[i] >> 16) & 0xFF)) >> 1;
-          @@ -293,6 +529,10 @@ void Gpu::gbaScanline308() {
+          @@ -293,6 +533,10 @@ void Gpu::gbaScanline308() {
                    if (frames++ >= Settings::frameskip)
                        frames = 0;
            
@@ -856,7 +869,7 @@ jobs:
                    // Stop execution here in case the frontend needs to do things
                    core->endFrame();
                    break;
-          @@ -369,9 +609,35 @@ void Gpu::scanline256() {
+          @@ -369,9 +613,35 @@ void Gpu::scanline256() {
                    core->dma[0].trigger(2);
            
                    // Start a display capture at the beginning of the frame if one was requested
@@ -893,7 +906,7 @@ jobs:
                    // Perform a display capture
                    if (displayCapture) {
                        // Determine the capture size
-          @@ -388,13 +654,21 @@ void Gpu::scanline256() {
+          @@ -388,13 +658,21 @@ void Gpu::scanline256() {
                        switch ((dispCapCnt & 0x60000000) >> 29) { // Capture source
                        case 0: { // Source A
                            // Choose from 2D engine A or the 3D engine
@@ -919,7 +932,7 @@ jobs:
                            break;
                        }
            
-          @@ -422,9 +696,10 @@ void Gpu::scanline256() {
+          @@ -422,9 +700,10 @@ void Gpu::scanline256() {
                            }
            
                            // Choose from 2D engine A or the 3D engine
@@ -932,7 +945,7 @@ jobs:
            
                            // Get the VRAM source address for the current scanline
                            uint32_t readOffset = ((dispCapCnt & 0x0C000000) >> 11) + vCount * width * 2;
-          @@ -434,10 +709,12 @@ void Gpu::scanline256() {
+          @@ -434,10 +713,12 @@ void Gpu::scanline256() {
                            uint8_t evb = std::min((dispCapCnt >> 8) & 0x1F, 16U);
            
                            // Copy a scanline to memory
@@ -946,7 +959,7 @@ jobs:
            
                                // Blend the color values
                                uint8_t r = std::min((((c1 >> 0) & 0x1F) * eva + ((c2 >> 0) & 0x1F) * evb) / 16, 31);
-          @@ -445,15 +722,27 @@ void Gpu::scanline256() {
+          @@ -445,15 +726,27 @@ void Gpu::scanline256() {
                                uint8_t b = std::min((((c1 >> 10) & 0x1F) * eva + ((c2 >> 10) & 0x1F) * evb) / 16, 31);
            
                                uint16_t color = BIT(15) | (b << 10) | (g << 5) | r;
@@ -974,7 +987,7 @@ jobs:
                        }
                    }
                }
-          @@ -527,10 +816,25 @@ void Gpu::scanline355() {
+          @@ -527,10 +820,25 @@ void Gpu::scanline355() {
                            memset(buffers.framebuffer, 0, 256 * 192 * 2 * sizeof(uint32_t));
                        }
            
@@ -1003,7 +1016,7 @@ jobs:
                            buffers.top3D = (powCnt1 & BIT(15));
                        }
            
-          @@ -545,6 +849,10 @@ void Gpu::scanline355() {
+          @@ -545,6 +853,10 @@ void Gpu::scanline355() {
                    if (frames++ >= Settings::frameskip)
                        frames = 0;
            
@@ -1014,7 +1027,7 @@ jobs:
                    // Apply cheats and stop execution in case the frontend needs to do things
                    core->actionReplay.applyCheats();
                    core->endFrame();
-          @@ -602,6 +910,7 @@ void Gpu::scanline355() {
+          @@ -602,6 +914,7 @@ void Gpu::scanline355() {
            }
            
            void Gpu::drawGbaThreaded() {
@@ -1022,7 +1035,7 @@ jobs:
                while (running.load()) {
                    // Wait until the next scanline should start
                    while (drawing.load() != 1) {
-          @@ -618,6 +927,7 @@ void Gpu::drawGbaThreaded() {
+          @@ -618,6 +931,7 @@ void Gpu::drawGbaThreaded() {
            }
            
            void Gpu::drawThreaded() {
@@ -1831,7 +1844,7 @@ jobs:
                void drawObjPixel(int line, int x, uint32_t pixel, int8_t priority);
            
           diff --git a/src/gpu_3d.cpp b/src/gpu_3d.cpp
-          index 4b1a0aa..a3c0962 100644
+          index 4b1a0aa..510a198 100644
           --- a/src/gpu_3d.cpp
           +++ b/src/gpu_3d.cpp
           @@ -17,6 +17,11 @@
@@ -1846,7 +1859,7 @@ jobs:
            #include <cstring>
            #include "core.h"
            
-          @@ -44,6 +49,25 @@ Vector Vector::operator*(Matrix &mtx) {
+          @@ -44,6 +49,33 @@ Vector Vector::operator*(Matrix &mtx) {
                return result;
            }
            
@@ -1869,10 +1882,18 @@ jobs:
           +    return x > 0 && y > 0 && y < x * (1.25 * 1.25);
           +}
           +
+          +uint32_t Gpu3D::hashProjection(const Matrix &mtx) {
+          +    // Tell projection matrices apart, for finding 3D drawn with the same view as a world
+          +    uint32_t hash = 2166136261u;
+          +    for (int i = 0; i < 16; i++)
+          +        hash = (hash ^ (uint32_t)mtx.data[i]) * 16777619u;
+          +    return hash;
+          +}
+          +
            Vertex Vertex::operator*(Matrix &mtx) {
                // Multiply a vertex with a matrix
                Vertex result = *this;
-          @@ -188,6 +212,16 @@ void Gpu3D::loadState(MemFile &file) {
+          @@ -188,6 +220,19 @@ void Gpu3D::loadState(MemFile &file) {
                polygonsIn = polygons1;
                polygonsOut = polygons2;
            
@@ -1880,16 +1901,19 @@ jobs:
           +    // vertices as spread across the wider screen if it's on (the exact wide positions are worked out again)
           +    memset(normal1, 0, sizeof(normal1));
           +    memset(normal2, 0, sizeof(normal2));
+          +    for (int i = 0; i < 2048; i++)
+          +        depths1[i] = depths2[i] = Depths();
           +    wideIn = wideOut = Settings::widescreen2D;
           +    projNormal = isNormalProjection(projection);
-          +        projSquare = isSquareProjection(projection);
+          +    projSquare = isSquareProjection(projection);
+          +    projKey = hashProjection(projection);
           +    for (int i = 0; i < 6144; i++)
           +        wideX[i] = verticesIn[i].x * Gpu2D::WS_WIDTH / 256;
           +
                // Reset the FIFO and refill it with loaded entries
                fifo.clear();
                uint32_t count;
-          @@ -388,23 +422,42 @@ void Gpu3D::runCommands() {
+          @@ -388,23 +433,42 @@ void Gpu3D::runCommands() {
            
            void Gpu3D::processVertices() {
                // Scale the viewport based on the high-res 3D setting
@@ -1941,7 +1965,7 @@ jobs:
                }
            
                // Count vertices as processed and update the viewport
-          @@ -437,6 +490,14 @@ void Gpu3D::swapBuffers() {
+          @@ -437,6 +501,14 @@ void Gpu3D::swapBuffers() {
                            p->wShift -= 4;
                }
            
@@ -1956,7 +1980,7 @@ jobs:
                // Swap the vertex buffers
                SWAP(verticesOut, verticesIn);
                vertexCountOut = vertexCountIn;
-          @@ -447,6 +508,7 @@ void Gpu3D::swapBuffers() {
+          @@ -447,6 +519,7 @@ void Gpu3D::swapBuffers() {
                SWAP(polygonsOut, polygonsIn);
                polygonCountOut = polygonCountIn;
                polygonCountIn = 0;
@@ -1964,7 +1988,7 @@ jobs:
            
                // Invalidate the 3D so a new frame is drawn
                core->gpu.invalidate3D();
-          @@ -461,6 +523,273 @@ void Gpu3D::swapBuffers() {
+          @@ -461,6 +534,337 @@ void Gpu3D::swapBuffers() {
                }
            }
            
@@ -1986,6 +2010,16 @@ jobs:
           +        core->memory.tex3D[(savedPolygon.textureAddr >> 17) & 0x3], savedPolygon.textureAddr & 0x1FFFF, swapCount))
           +        flags |= WIDE_CAPTURE;
           +
+          +    // Keep what tells 3D drawn right in front of the camera over a world (see fitNormalPolygons)
+          +    Depths &depth = polygonDepths(polygonsIn)[polygonCountIn];
+          +    depth.wMin = depth.wMax = vertices[0].w;
+          +    for (int i = 1; i < size; i++) {
+          +        depth.wMin = std::min(depth.wMin, vertices[i].w);
+          +        depth.wMax = std::max(depth.wMax, vertices[i].w);
+          +    }
+          +    depth.projKey = projKey;
+          +    depth.plain = !(beginAttr & 0xF) && !(beginAttr & BIT(15)); // no lights, no fog
+          +
           +    if (wsDebug) {
           +        // Keep what the debug info shows about the polygon
           +        PolyDebug &d = polyDebug(polygonsIn)[polygonCountIn];
@@ -1994,7 +2028,7 @@ jobs:
           +        d.persp = (projection.data[11] != 0);
           +        d.flat = flat;
           +        d.w = vertices[0].w;
-          +        d.attr = debugAttr;
+          +        d.attr = beginAttr;
           +    }
           +
           +    if (!flat)
@@ -2021,6 +2055,45 @@ jobs:
           +    return flags;
           +}
           +
+          +void Gpu3D::findNearPolygons(const uint8_t *flags, uint8_t *near) {
+          +    // Widescreen cheat mode: mark the polygons drawn right in front of the camera over a world (see fitNormalPolygons)
+          +    // The world's view is the one most of the polygons with corners at different depths were drawn with
+          +    Depths *depths = polygonDepths(polygonsIn);
+          +    static uint32_t keys[2048];
+          +    int count = 0;
+          +    for (int i = 0; i < polygonCountIn; i++) {
+          +        if ((flags[i] & (NORMAL_VIEW | DEPTHS)) == DEPTHS)
+          +            keys[count++] = depths[i].projKey;
+          +    }
+          +    if (count == 0) return;
+          +    std::sort(keys, keys + count);
+          +    uint32_t worldKey = keys[0];
+          +    for (int i = 0, j, most = 0; i < count; i = j) {
+          +        for (j = i; j < count && keys[j] == keys[i]; j++);
+          +        if (j - i > most) {
+          +            most = j - i;
+          +            worldKey = keys[i];
+          +        }
+          +    }
+          +
+          +    // The middle depth of everything drawn with that view, going by each polygon's farthest corner
+          +    static int32_t far[2048];
+          +    int total = 0;
+          +    for (int i = 0; i < polygonCountIn; i++) {
+          +        if (depths[i].projKey == worldKey)
+          +            far[total++] = depths[i].wMax;
+          +    }
+          +    if (total < 8) return;
+          +    std::nth_element(far, far + total / 2, far + total);
+          +    int64_t middle = far[total / 2];
+          +    if (middle <= 0) return;
+          +
+          +    for (int i = 0; i < polygonCountIn; i++) {
+          +        const Depths &d = depths[i];
+          +        near[i] = (d.projKey == worldKey && d.plain && d.wMin > 0 && (int64_t)d.wMax * 5 < middle * 2);
+          +    }
+          +}
+          +
           +void Gpu3D::fitNormalPolygons() {
           +    // A widescreen cheat makes a game draw its 3D for a wider view, squeezed into the normal 3D image. In
           +    // widescreen cheat mode, a frame like that is drawn across the wider screen instead (342 pixels wide instead
@@ -2033,6 +2106,10 @@ jobs:
           +    // screen space (like a message box opening): those were drawn for the normal screen too, like the 2D they line
           +    // up with, so they keep their normal shape as well (the smaller ones, which might follow something in the world,
           +    // and the ones spanning the whole width, aren't moved)
+          +    // A game can also draw things like a message box and its tail with the world's own view, placed right in front
+          +    // of the camera to land where it wants them on the screen: those keep their normal shape too, going by 3D drawn
+          +    // with the view most of the world uses, with every corner in front of the camera and nearer than 0.4 of the
+          +    // middle depth of everything drawn with that view, and with no lights and no fog (which the world's 3D uses)
           +    // 3D textured with a kept display capture of 3D drawn for a wide view (like a frozen picture of the screen a game
           +    // zooms into for a transition) is spread like the rest whatever its view, so the picture fills the wider screen
           +    // at its proper shape again
@@ -2041,14 +2118,20 @@ jobs:
           +    for (int i = 0; i < polygonCountIn && !world; i++)
           +        world = (flags[i] & (NORMAL_VIEW | DEPTHS)) == DEPTHS;
           +
+          +    static uint8_t near[2048];
+          +    memset(near, 0, polygonCountIn);
+          +    if (world && Settings::widescreen2D)
+          +        findNearPolygons(flags, near);
+          +
           +    static uint8_t normal[2048];
           +    bool wide = false;
           +    for (int i = 0; i < polygonCountIn; i++) {
-          +        normal[i] = !(flags[i] & WIDE_CAPTURE) && ((flags[i] & NORMAL_VIEW) || (world && (flags[i] & FLAT_BOX)));
+          +        normal[i] = !(flags[i] & WIDE_CAPTURE) &&
+          +            ((flags[i] & NORMAL_VIEW) || (world && ((flags[i] & FLAT_BOX) || near[i])));
           +        wide |= !normal[i];
           +    }
           +    if (wsDebug && Settings::widescreen2D && scaleIn)
-          +        debugPolygons(flags, normal, world);
+          +        debugPolygons(flags, normal, world, near);
           +
           +    // Without polygons there's nothing to go by, so keep the last frame's choice
           +    if (polygonCountIn > 0)
@@ -2095,22 +2178,24 @@ jobs:
           +    }
           +}
           +
-          +void Gpu3D::debugPolygons(uint8_t *flags, uint8_t *normal, bool world) {
+          +void Gpu3D::debugPolygons(uint8_t *flags, uint8_t *normal, bool world, const uint8_t *near) {
           +    // Widescreen cheat mode debug info (temporary): in a frame where most polygons are the same as the frame before
           +    // (so the camera is still) but some are new (something just popped up, like a message box opening), sort the new ones
           +    // into groups drawn the same way (view, depth, texture format and attributes), whatever their shape or size.
           +    // Over the next half second, keep the three widest groups, then put out a line about each:
           +    // n: how many, mw: the widest one's width, x/y: the area they cover, P/O: perspective or not, then the view's
           +    // X and Y scale (4096 is 1.0), f: all at one depth, v: the widest one's corners, b: all box-shaped on the screen,
-          +    // t: the widest one's texture format, address and size, a: attributes, w: its depth, c: its flags (1 normal view,
-          +    // 2 depths, 4 flat box, 8 wide capture texture), W: the frame has a world, N: it keeps its normal shape
+          +    // t: the widest one's texture format, address and size, a: attributes, w: the nearest and farthest corners'
+          +    // depths (in whole units), c: the widest one's flags (1 normal view, 2 depths, 4 flat box, 8 wide capture
+          +    // texture, 16 near the camera), W: the frame has a world, N: how many of them keep their normal shape
           +    PolyDebug *debug = polyDebug(polygonsIn);
           +    int now = debugFrame & 1, last = now ^ 1;
           +    debugFrame++;
           +
           +    struct Group {
           +        uint64_t sig;
-          +        int count, widest, maxWidth, x0, x1, y0, y1;
+          +        int count, widest, maxWidth, x0, x1, y0, y1, normals;
+          +        int32_t wMin, wMax;
           +        bool box;
           +    };
           +    static Group groups[32];
@@ -2169,12 +2254,15 @@ jobs:
           +            while (g < groupCount && groups[g].sig != sig) g++;
           +            if (g == groupCount) {
           +                if (groupCount == 32) continue;
-          +                groups[g] = { sig, 0, i, -1, INT32_MAX, INT32_MIN, INT32_MAX, INT32_MIN, true };
+          +                groups[g] = { sig, 0, i, -1, INT32_MAX, INT32_MIN, INT32_MAX, INT32_MIN, 0, INT32_MAX, INT32_MIN, true };
           +                groupCount++;
           +            }
           +            Group &gr = groups[g];
           +            int width = rects[i][1] - rects[i][0];
           +            gr.count++;
+          +            gr.normals += normal[i];
+          +            gr.wMin = std::min(gr.wMin, polygonDepths(polygonsIn)[i].wMin);
+          +            gr.wMax = std::max(gr.wMax, polygonDepths(polygonsIn)[i].wMax);
           +            gr.box &= boxed[i];
           +            gr.x0 = std::min<int>(gr.x0, rects[i][0]);
           +            gr.x1 = std::max<int>(gr.x1, rects[i][1]);
@@ -2215,10 +2303,10 @@ jobs:
           +        debugBestSig[slot] = gr.sig;
           +        debugBestWidth[slot] = width;
           +        snprintf(debugBestText[slot], sizeof(debugBestText[slot]),
-          +                 "WS n%d mw%d x%d-%d y%d-%d %c x%d y%d f%d v%d b%d t%d@%05X %dx%d a%08X w%d c%d W%d N%d",
+          +                 "WS n%d mw%d x%d-%d y%d-%d %c x%d y%d f%d v%d b%d t%d@%05X %dx%d a%08X w%d-%d c%d W%d N%d",
           +                 gr.count, gr.maxWidth, gr.x0, gr.x1, gr.y0, gr.y1, d.persp ? 'P' : 'O', (int)d.projX, (int)d.projY,
-          +                 d.flat, p->size, gr.box, p->textureFmt, p->textureAddr, p->sizeS, p->sizeT, d.attr, (int)d.w,
-          +                 flags[i], world, normal[i]);
+          +                 d.flat, p->size, gr.box, p->textureFmt, p->textureAddr, p->sizeS, p->sizeT, d.attr,
+          +                 (int)(gr.wMin / 4096), (int)((gr.wMax + 4095) / 4096), flags[i] | (near[i] ? 16 : 0), world, gr.normals);
           +        if (debugWindow == 0) debugWindow = 30;
           +    }
           +
@@ -2238,16 +2326,17 @@ jobs:
            void Gpu3D::addVertex() {
                // Set the new vertex
                if (vertexCountIn >= 6144) return;
-          @@ -486,6 +815,8 @@ void Gpu3D::addVertex() {
+          @@ -486,6 +890,9 @@ void Gpu3D::addVertex() {
                if (clipDirty) {
                    clip = coordinate * projection;
                    clipDirty = false;
           +        projNormal = isNormalProjection(projection);
           +        projSquare = isSquareProjection(projection);
+          +        projKey = hashProjection(projection);
                }
            
                // Transform the vertex
-          @@ -661,6 +992,7 @@ void Gpu3D::addPolygon() {
+          @@ -661,6 +1068,7 @@ void Gpu3D::addPolygon() {
                polygonsIn[polygonCountIn] = savedPolygon;
                polygonsIn[polygonCountIn].crossed = (polygonType == 3 && !clip);
                polygonsIn[polygonCountIn].paletteAddr <<= 4 - (savedPolygon.textureFmt == 2);
@@ -2255,43 +2344,46 @@ jobs:
            
                // Move to the next polygon
                polygonCountIn++;
-          @@ -1291,6 +1623,7 @@ void Gpu3D::beginVtxsCmd(uint32_t param) {
+          @@ -1291,6 +1699,7 @@ void Gpu3D::beginVtxsCmd(uint32_t param) {
                savedPolygon.alpha = ((polygonAttr & 0x001F0000) >> 16) * 2;
                if (savedPolygon.alpha > 0) savedPolygon.alpha++;
                savedPolygon.id = (polygonAttr & 0x3F000000) >> 24;
-          +    debugAttr = polygonAttr;
+          +    beginAttr = polygonAttr;
            }
            
            void Gpu3D::swapBuffersCmd(uint32_t param) {
-          @@ -1339,6 +1672,8 @@ void Gpu3D::boxTestCmd(std::vector<uint32_t> &params) {
+          @@ -1339,6 +1748,9 @@ void Gpu3D::boxTestCmd(std::vector<uint32_t> &params) {
                if (clipDirty) {
                    clip = coordinate * projection;
                    clipDirty = false;
           +        projNormal = isNormalProjection(projection);
           +        projSquare = isSquareProjection(projection);
+          +        projKey = hashProjection(projection);
                }
            
                // Get the transformed vertices of the box
-          @@ -1393,6 +1728,8 @@ void Gpu3D::posTestCmd(std::vector<uint32_t> &params) {
+          @@ -1393,6 +1805,9 @@ void Gpu3D::posTestCmd(std::vector<uint32_t> &params) {
                if (clipDirty) {
                    clip = coordinate * projection;
                    clipDirty = false;
           +        projNormal = isNormalProjection(projection);
           +        projSquare = isSquareProjection(projection);
+          +        projKey = hashProjection(projection);
                }
            
                // Multiply the vertex with the clip matrix and set the result
-          @@ -1741,6 +2078,8 @@ uint32_t Gpu3D::readClipMtxResult(int index) {
+          @@ -1741,6 +2156,9 @@ uint32_t Gpu3D::readClipMtxResult(int index) {
                if (clipDirty) {
                    clip = coordinate * projection;
                    clipDirty = false;
           +        projNormal = isNormalProjection(projection);
           +        projSquare = isSquareProjection(projection);
+          +        projKey = hashProjection(projection);
                }
            
                // Read from one of the CLIPMTX_RESULT registers
           diff --git a/src/gpu_3d.h b/src/gpu_3d.h
-          index 3ce700d..8ad2c85 100644
+          index 3ce700d..cc5a1af 100644
           --- a/src/gpu_3d.h
           +++ b/src/gpu_3d.h
           @@ -97,6 +97,22 @@ public:
@@ -2326,7 +2418,7 @@ jobs:
                Core *core;
            
                GXState state = GX_IDLE;
-          @@ -182,6 +200,43 @@ private:
+          @@ -182,6 +200,55 @@ private:
                _Polygon *polygonsIn = polygons1;
                uint16_t polygonCountIn = 0;
            
@@ -2334,6 +2426,7 @@ jobs:
           +    // Each polygon's flags are kept outside the polygons, so save states keep their format; after loading, they
           +    // count as wide
           +    bool projNormal = false, projSquare = false;
+          +    uint32_t projKey = 0; // tells apart projections, for 3D drawn with the same view as a world
           +    bool wideIn = false;
           +
           +    // Widescreen cheat mode: each in vertex's X position spread across the wider screen, worked out exactly
@@ -2349,7 +2442,7 @@ jobs:
           +    };
           +    PolyDebug debug1[2048], debug2[2048];
           +    PolyDebug *polyDebug(_Polygon *polygons) { return (polygons == polygons1) ? debug1 : debug2; }
-          +    uint32_t debugAttr = 0;
+          +    uint32_t beginAttr = 0; // the polygon attributes the polygons being added were begun with
           +    uint64_t debugKeys[2][2048] = {};
           +    int debugKeyCount[2] = {}, debugFrame = 0, debugWindow = 0, debugLines = 0, debugBestCount = 0;
           +    static const int DEBUG_LINES = 3;
@@ -2357,14 +2450,25 @@ jobs:
           +    int debugBestWidth[DEBUG_LINES] = {};
           +    char debugText[DEBUG_LINES][128] = {}, debugBestText[DEBUG_LINES][128] = {};
           +    uint32_t debugCount = 0;
-          +    void debugPolygons(uint8_t *flags, uint8_t *normal, bool world);
+          +    void debugPolygons(uint8_t *flags, uint8_t *normal, bool world, const uint8_t *near);
           +
           +    // Widescreen cheat mode: for each polygon, how it was drawn (see polygonFlags)
           +    enum : uint8_t { NORMAL_VIEW = BIT(0), DEPTHS = BIT(1), FLAT_BOX = BIT(2), WIDE_CAPTURE = BIT(3) };
           +    uint32_t swapCount = 0; // counts frames, for checking textures against kept display captures once a frame
           +    uint8_t normal1[2048] = {}, normal2[2048] = {};
           +    uint8_t *normalFlags(_Polygon *polygons) { return (polygons == polygons1) ? normal1 : normal2; }
+          +
+          +    // Widescreen cheat mode: for each polygon, what tells 3D drawn right in front of the camera over a world
+          +    struct Depths {
+          +        int32_t wMin = 0, wMax = 0; // its nearest and farthest corners' W (their depth, in perspective)
+          +        uint32_t projKey = 0; // the projection it was drawn with
+          +        bool plain = false; // drawn with no lights and no fog
+          +    };
+          +    Depths depths1[2048], depths2[2048];
+          +    Depths *polygonDepths(_Polygon *polygons) { return (polygons == polygons1) ? depths1 : depths2; }
+          +    static uint32_t hashProjection(const Matrix &m);
           +    uint8_t polygonFlags(Vertex *vertices, int size);
+          +    void findNearPolygons(const uint8_t *flags, uint8_t *near);
           +    void fitNormalPolygons();
           +
                Vertex savedVertex;
@@ -3071,10 +3175,10 @@ jobs:
           +};
           diff --git a/src/libretro/auto_swap.h b/src/libretro/auto_swap.h
           new file mode 100644
-          index 0000000..a912020
+          index 0000000..f1c633d
           --- /dev/null
           +++ b/src/libretro/auto_swap.h
-          @@ -0,0 +1,405 @@
+          @@ -0,0 +1,412 @@
           +#pragma once
           +
           +// Auto Swap Screens: which screen to show in the main spot, from what the game does
@@ -3111,7 +3215,8 @@ jobs:
           +// - Changes that are a fade over most of a screen (every color scaled darker or brighter by the same amount, like
           +//   the top screen dimming while a menu is open, or a screen fading to black for a door) don't count as that screen
           +//   doing something. The top screen lighting up again after dimming brings the action back to it right away (like
-          +//   closing the X menu).
+          +//   closing the X menu). The top screen dimming after a press means the action went to the bottom one, so other
+          +//   changes on the top then (like a bar coming up with the dim) don't keep it from following the press there.
           +
           +#include <algorithm>
           +#include <cstdint>
@@ -3122,7 +3227,7 @@ jobs:
           +public:
           +  static const int SETTLE_FRAMES = 6; // frames the main picture has to stay on a screen
           +  static const int WARMUP_FRAMES = 64; // frames to learn the screens before following the action
-          +  static const int WATCH_FRAMES = 12; // frames to watch the screens after a button press
+          +  static const int WATCH_FRAMES = 24; // frames to watch the screens after a button press
           +  static const int BURST_FRAMES = 20; // longest burst of change that counts as something appearing
           +  static const int CALM_AFTER = 4; // frames the bottom screen has to be calm again after a burst
           +  static const int BUSY_FRAMES = 15; // frames the top screen has to stay busy
@@ -3231,6 +3336,7 @@ jobs:
           +      {
           +        watch = WATCH_FRAMES;
           +        react[0] = react[1] = 0;
+          +        pressDim = false;
           +        afterPress = AFTER_FRAMES;
           +        topHits = bottomQuiet = 0;
           +      }
@@ -3241,14 +3347,18 @@ jobs:
           +      }
           +      else if (watch > 0)
           +      {
-          +        // After a new button press, watch which screen reacts, deciding early if it's clear
+          +        // After a new button press, watch which screen reacts, deciding early if it's clear. The top screen dimming
+          +        // means the action went to the bottom one (like a menu opening there), so what else changes on the top then
+          +        // (like a bar coming up with it) doesn't count against the bottom
           +        react[0] += excess[0];
           +        react[1] += excess[1];
+          +        pressDim |= (topFade && fadeDirection[0] < 0);
+          +        float topReact = pressDim ? 0.0f : react[0];
           +        if (--watch == 0 || react[0] > REACT * 4 || react[1] > REACT * 4)
           +        {
           +          bool reacted = true;
           +          // Not for the bottom screen just going blank, or with the top one lighting up again
-          +          if (react[1] >= REACT && react[0] < react[1] / 4 && !bottomBlank && litWatch == 0)
+          +          if (react[1] >= REACT && topReact < react[1] / 4 && !bottomBlank && litWatch == 0)
           +            want = true;
           +          else if (react[0] >= REACT && react[1] < react[0] / 4)
           +            want = false;
@@ -3467,6 +3577,7 @@ jobs:
           +  int calmFrames = 0, pictureCount = 0, homeCount = 0, peakDiff = 0, homeFor = 0, blankFor = 0;
           +  int afterPress = 0, dimCalm = 0, litWatch = 0;
           +  bool dimming = false, dimmed = false; // whether the top screen is getting darker, or stays dimmed
+          +  bool pressDim = false; // whether the top screen got darker since the last button press
           +  uint32_t topHits = 0, bottomQuiet = 0; // whether each screen did something new, for each of the last frames
           +  uint32_t picture[SAMPLES] = {}, home[SAMPLES] = {}; // the bottom screen's sampled pixels when calm, and before following
           +  uint64_t pictureStill[SAMPLES / 64] = {}, homeStill[SAMPLES / 64] = {}; // which of them were still then
@@ -8291,6 +8402,9 @@ jobs:
           grep -q isWideCaptureTexture noods-src/src/gpu.cpp
           grep -q WIDE_CAPTURE noods-src/src/gpu_3d.h
           grep -q getWsDebugLines noods-src/src/gpu_3d.h
+          grep -q findNearPolygons noods-src/src/gpu_3d.cpp
+          grep -q hashProjection noods-src/src/gpu_3d.cpp
+          grep -q pressDim noods-src/src/libretro/auto_swap.h
 
       - name: Build the core for iOS (arm64)
         shell: bash
