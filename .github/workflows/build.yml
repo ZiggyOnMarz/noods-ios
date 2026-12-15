@@ -132,6 +132,10 @@
 #   something else shows up on the top with it, and a big jump in brightness
 #   in one frame (like a bright menu over a dark screen) no longer counts as
 #   a fade.
+# - Auto Swap Screens: after both screens go black (like leaving the trainer
+#   card back to the menu), the bottom gets a second to come back before the
+#   top takes over, and when the top screen lights back up after a press (like
+#   closing a menu), the press doesn't send it to the bottom.
 # - Widescreen Debug Info (temporary, off by default): when 3D pops up while
 #   the camera is still (like a speech bubble opening), shows up to three
 #   lines about how it is drawn, to work out how a game draws it. It goes away
@@ -3175,10 +3179,10 @@ jobs:
           +};
           diff --git a/src/libretro/auto_swap.h b/src/libretro/auto_swap.h
           new file mode 100644
-          index 0000000..f1c633d
+          index 0000000..b3c783b
           --- /dev/null
           +++ b/src/libretro/auto_swap.h
-          @@ -0,0 +1,412 @@
+          @@ -0,0 +1,420 @@
           +#pragma once
           +
           +// Auto Swap Screens: which screen to show in the main spot, from what the game does
@@ -3211,12 +3215,15 @@ jobs:
           +//   that were still then, once enough of them changed in between. Also go back to the top one after a press if the
           +//   bottom one goes quiet while the top one keeps doing something new (like text coming up there). A press doesn't
           +//   switch to the bottom screen if all it did was make it blank, and a blank bottom screen doesn't stay in the main
-          +//   spot while the top isn't blank.
+          +//   spot while the top isn't blank (after both were blank, like leaving a menu's page, the bottom gets a while to
+          +//   come back after the top first).
           +// - Changes that are a fade over most of a screen (every color scaled darker or brighter by the same amount, like
           +//   the top screen dimming while a menu is open, or a screen fading to black for a door) don't count as that screen
           +//   doing something. The top screen lighting up again after dimming brings the action back to it right away (like
           +//   closing the X menu). The top screen dimming after a press means the action went to the bottom one, so other
-          +//   changes on the top then (like a bar coming up with the dim) don't keep it from following the press there.
+          +//   changes on the top then (like a bar coming up with the dim) don't keep it from following the press there; and
+          +//   the top screen lighting up after a press means the action came back to it, even if it wasn't seen dimming (like
+          +//   coming back from black already dimmed), so the press doesn't follow the bottom one then.
           +
           +#include <algorithm>
           +#include <cstdint>
@@ -3240,6 +3247,7 @@ jobs:
           +  static const int HOME_FRAMES = 10; // frames the bottom screen has to look like it did before to go back to the top
           +  static const int PICTURE_CALM = 8; // frames the bottom screen has to be calm to remember how it looks
           +  static const int BLANK_FRAMES = 8; // frames the bottom screen can be blank in the main spot while the top isn't
+          +  static const int BLACKOUT_FRAMES = 60; // frames the top screen has to be back after being blank before that counts
           +  static const int BLANK_AFTER = 16; // frames after a screen was blank that something appearing still doesn't count
           +  static const int AFTER_FRAMES = 45; // frames after a press to watch for the action moving on to the top screen
           +  static const int QUIET_FRAMES = 8; // frames the bottom screen has to be quiet for that (all but one, with the top busy in half)
@@ -3336,7 +3344,7 @@ jobs:
           +      {
           +        watch = WATCH_FRAMES;
           +        react[0] = react[1] = 0;
-          +        pressDim = false;
+          +        pressDim = pressLit = false;
           +        afterPress = AFTER_FRAMES;
           +        topHits = bottomQuiet = 0;
           +      }
@@ -3353,12 +3361,14 @@ jobs:
           +        react[0] += excess[0];
           +        react[1] += excess[1];
           +        pressDim |= (topFade && fadeDirection[0] < 0);
+          +        pressLit |= (topFade && fadeDirection[0] > 0 && sinceBlank[0] > BLANK_AFTER);
           +        float topReact = pressDim ? 0.0f : react[0];
           +        if (--watch == 0 || react[0] > REACT * 4 || react[1] > REACT * 4)
           +        {
           +          bool reacted = true;
-          +          // Not for the bottom screen just going blank, or with the top one lighting up again
-          +          if (react[1] >= REACT && topReact < react[1] / 4 && !bottomBlank && litWatch == 0)
+          +          // Not for the bottom screen just going blank, or with the top one lighting up again (whether or not it
+          +          // was seen dimming, like when it came back from black already dimmed)
+          +          if (react[1] >= REACT && topReact < react[1] / 4 && !bottomBlank && litWatch == 0 && !pressLit)
           +            want = true;
           +          else if (react[0] >= REACT && react[1] < react[0] / 4)
           +            want = false;
@@ -3467,8 +3477,9 @@ jobs:
           +        }
           +      }
           +
-          +      // Don't stay on the bottom screen while it's blank and the top one isn't, like after the bottom turned off
-          +      blankFor = (bottom && mainTop && bottomBlank && !topBlank) ? blankFor + 1 : 0;
+          +      // Don't stay on the bottom screen while it's blank and the top one isn't, like after the bottom turned off;
+          +      // after both went blank (like leaving a menu's page), give the bottom a while to come back after the top
+          +      blankFor = (bottom && mainTop && bottomBlank && !topBlank && sinceBlank[0] > BLACKOUT_FRAMES) ? blankFor + 1 : 0;
           +      if (blankFor >= BLANK_FRAMES)
           +      {
           +        decided = true;
@@ -3578,6 +3589,7 @@ jobs:
           +  int afterPress = 0, dimCalm = 0, litWatch = 0;
           +  bool dimming = false, dimmed = false; // whether the top screen is getting darker, or stays dimmed
           +  bool pressDim = false; // whether the top screen got darker since the last button press
+          +  bool pressLit = false; // whether the top screen got brighter since the last button press (not coming from blank)
           +  uint32_t topHits = 0, bottomQuiet = 0; // whether each screen did something new, for each of the last frames
           +  uint32_t picture[SAMPLES] = {}, home[SAMPLES] = {}; // the bottom screen's sampled pixels when calm, and before following
           +  uint64_t pictureStill[SAMPLES / 64] = {}, homeStill[SAMPLES / 64] = {}; // which of them were still then
@@ -8405,6 +8417,8 @@ jobs:
           grep -q findNearPolygons noods-src/src/gpu_3d.cpp
           grep -q hashProjection noods-src/src/gpu_3d.cpp
           grep -q pressDim noods-src/src/libretro/auto_swap.h
+          grep -q BLACKOUT_FRAMES noods-src/src/libretro/auto_swap.h
+          grep -q pressLit noods-src/src/libretro/auto_swap.h
 
       - name: Build the core for iOS (arm64)
         shell: bash
