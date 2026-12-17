@@ -84,7 +84,7 @@
 #   the bottom, walking and text on the top), and without one it shows a menu
 #   coming up on the bottom and an attack playing out on the top. It learns
 #   how much each screen usually moves, so moving backgrounds and animation
-#   don't count. "3D screen only" is the old way (only the main picture).
+#   don't count.
 # - Widescreen Cheat Mode with both screens showing: the touch screen keeps
 #   its normal width (no black sides), so both screens can be bigger.
 # - Touch: a tap lands on the right spot after the screens move (the swap
@@ -136,10 +136,14 @@
 #   card back to the menu), the bottom gets a second to come back before the
 #   top takes over, and when the top screen lights back up after a press (like
 #   closing a menu), the press doesn't send it to the bottom.
-# - Widescreen Debug Info (temporary, off by default): when 3D pops up while
-#   the camera is still (like a speech bubble opening), shows up to three
-#   lines about how it is drawn, to work out how a game draws it. It goes away
-#   once the bubble is fixed.
+# - Auto Swap Screens: moving the cursor in a menu on the bottom (like
+#   Options, where help text types out on the top for each item) stays on the
+#   bottom. After both screens go black and come back looking like they did
+#   before (like back in the X menu from the trainer card or Options), it
+#   shows the same screen as before, with no flash of the top, and closing
+#   the menu then goes straight back to the top. A dark screen fading to black
+#   counts as a fade. The "3D screen only" choice and the temporary
+#   Widescreen Debug Info option are gone.
 # The full patch is in the step below.
 #
 # Runs on every push, or from Actions > this workflow > Run workflow.
@@ -400,7 +404,7 @@ jobs:
                int winWidth = 0, winHeight = 0;
                int minWidth = 0, minHeight = 0;
           diff --git a/src/gpu.cpp b/src/gpu.cpp
-          index f025844..244ef1a 100644
+          index f025844..6a5ebaf 100644
           --- a/src/gpu.cpp
           +++ b/src/gpu.cpp
           @@ -17,8 +17,11 @@
@@ -511,7 +515,7 @@ jobs:
            uint16_t Gpu::rgb6ToRgb5(uint32_t color) {
                // Convert an RGB6 value to an RGB5 value
                uint8_t r = ((color >> 0) & 0x3F) / 2;
-          @@ -92,31 +173,128 @@ uint16_t Gpu::rgb6ToRgb5(uint32_t color) {
+          @@ -92,31 +173,139 @@ uint16_t Gpu::rgb6ToRgb5(uint32_t color) {
                return BIT(15) | (b << 10) | (g << 5) | r;
            }
            
@@ -529,11 +533,12 @@ jobs:
           +            out[y * stride + x] = color;
           +}
           +
-          +static inline void classifyFade(uint32_t from, uint32_t to, int *scaled, int *whitened) {
+          +static inline void classifyFade(uint32_t from, uint32_t to, int *scaled, int *whitened, int *darkened) {
           +    // Check if a pixel's change fits a fade: all of its color channels scaled by the same amount (darker, or brighter
           +    // from dark), or all of their distances from white scaled by the same amount (whiter, or less white), within 1.5
           +    // steps for rounding; count it under that amount, in 1/32 steps up to 4. Colors too dark (or too close to white)
-          +    // can't be told apart from other small changes, so they don't count
+          +    // can't be told apart from other small changes, so they don't count that way; but one too dark that only got
+          +    // darker is counted apart, since that's what a fade to black looks like at its end, or over a dark picture
           +    int c0[3] = { int(from & 0x3F), int((from >> 6) & 0x3F), int((from >> 12) & 0x3F) };
           +    int c1[3] = { int(to & 0x3F), int((to >> 6) & 0x3F), int((to >> 12) & 0x3F) };
           +    for (int white = 0; white < 2; white++) {
@@ -544,7 +549,11 @@ jobs:
           +            sumA += a[c];
           +            sumB += b[c];
           +        }
-          +        if (sumA < 18) continue;
+          +        if (sumA < 18) {
+          +            if (!white && sumB < sumA && b[0] <= a[0] && b[1] <= a[1] && b[2] <= a[2])
+          +                (*darkened)++;
+          +            continue;
+          +        }
           +        bool fits = true;
           +        for (int c = 0; c < 3 && fits; c++)
           +            fits = 2 * std::abs(b[c] * sumA - a[c] * sumB) <= 3 * sumA;
@@ -570,7 +579,7 @@ jobs:
           +    if (!gbaCrop && !core->gbaMode) {
           +        for (int screen = 0; screen < 2; screen++) {
           +            int changed = 0, still = 0, settled = 0, i = 0;
-          +            int scaled[128] = {}, whitened[128] = {};
+          +            int scaled[128] = {}, whitened[128] = {}, darkened = 0;
           +            for (int y = 2; y < 192; y += 4) {
           +                for (int x = 2; x < 256; x += 4, i++) {
           +                    uint32_t value = buffers.framebuffer[screen * 256 * 192 + y * 256 + x] & 0x3FFFF;
@@ -580,7 +589,7 @@ jobs:
           +                    if (change) {
           +                        changed++;
           +                        still += ((before & (before - 1)) == 0 || (before & 0xFFFFFF) == 0);
-          +                        classifyFade(screenSamples[screen][i], value, scaled, whitened);
+          +                        classifyFade(screenSamples[screen][i], value, scaled, whitened, &darkened);
           +                    }
           +                    else {
           +                        settled += ((now & 0x1FF) == 0x100);
@@ -625,6 +634,12 @@ jobs:
           +                    }
           +                }
           +            }
+          +            // Dark colors that only got darker go with a fade darker (or make one, without any other)
+          +            if (direction < 0 || fade == 0) {
+          +                fade += darkened;
+          +                if (darkened > 0)
+          +                    direction = -1;
+          +            }
           +            screenFade[screen] = fade / float(64 * 48);
           +            screenFadeDirection[screen] = direction;
           +        }
@@ -656,7 +671,7 @@ jobs:
                }
                else if (core->gbaMode) {
                    int offset = (powCnt1 & BIT(15)) ? 0 : (256 * 192); // Display swap
-          @@ -126,87 +304,149 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
+          @@ -126,87 +315,149 @@ bool Gpu::getFrame(uint32_t *out, bool gbaCrop) {
                    // The DS draws the GBA screen by capturing it to alternating VRAM blocks and then displaying that
                    // While not used officially, it's possible to copy images into VRAM before entering GBA mode to use as a border
                    // Output the GBA frame, centered, with the current VRAM border around it
@@ -702,7 +717,7 @@ jobs:
           -
           -            // Clear the secondary display
           -            memset(&out[(256 * 192 - offset) * 4], 0, 256 * 192 * 4 * sizeof(uint32_t));
-                   }
+          -        }
           -        else {
           -            // Draw to a native resolution buffer
           -            for (int y = 0; y < 192; y++)
@@ -712,7 +727,7 @@ jobs:
           -
           -            // Clear the secondary display
           -            memset(&out[256 * 192 - offset], 0, 256 * 192 * sizeof(uint32_t));
-          -        }
+                   }
           -    }
           -    else {
           -        // Output the full frame in RGB8 format
@@ -794,9 +809,13 @@ jobs:
           +                            fillBlock(block, stride, scale, rgb6ToRgb8(value));
           +                        }
           +                    }
-          +                }
-          +            }
-          +        }
+                           }
+                       }
+                   }
+          -        else {
+          -            // Draw to a native resolution buffer
+          -            for (int i = 0; i < 256 * 192 * 2; i++)
+          -                out[i] = rgb6ToRgb8(buffers.framebuffer[i]);
           +    }
           +    else if (scale > 1) {
           +        // Output the full frame in RGB8 format, upscaled
@@ -824,13 +843,9 @@ jobs:
           +                }
           +                else {
           +                    fillBlock(block, stride, scale, rgb6ToRgb8(value));
-                           }
-                       }
-                   }
-          -        else {
-          -            // Draw to a native resolution buffer
-          -            for (int i = 0; i < 256 * 192 * 2; i++)
-          -                out[i] = rgb6ToRgb8(buffers.framebuffer[i]);
+          +                }
+          +            }
+          +        }
           +    }
           +    else {
           +        // Draw to a native resolution buffer
@@ -862,7 +877,7 @@ jobs:
                        uint8_t r = (((prev[i] >> 0) & 0xFF) + ((out[i] >> 0) & 0xFF)) >> 1;
                        uint8_t g = (((prev[i] >> 8) & 0xFF) + ((out[i] >> 8) & 0xFF)) >> 1;
                        uint8_t b = (((prev[i] >> 16) & 0xFF) + ((out[i] >> 16) & 0xFF)) >> 1;
-          @@ -293,6 +533,10 @@ void Gpu::gbaScanline308() {
+          @@ -293,6 +544,10 @@ void Gpu::gbaScanline308() {
                    if (frames++ >= Settings::frameskip)
                        frames = 0;
            
@@ -873,7 +888,7 @@ jobs:
                    // Stop execution here in case the frontend needs to do things
                    core->endFrame();
                    break;
-          @@ -369,9 +613,35 @@ void Gpu::scanline256() {
+          @@ -369,9 +624,35 @@ void Gpu::scanline256() {
                    core->dma[0].trigger(2);
            
                    // Start a display capture at the beginning of the frame if one was requested
@@ -910,7 +925,7 @@ jobs:
                    // Perform a display capture
                    if (displayCapture) {
                        // Determine the capture size
-          @@ -388,13 +658,21 @@ void Gpu::scanline256() {
+          @@ -388,13 +669,21 @@ void Gpu::scanline256() {
                        switch ((dispCapCnt & 0x60000000) >> 29) { // Capture source
                        case 0: { // Source A
                            // Choose from 2D engine A or the 3D engine
@@ -936,7 +951,7 @@ jobs:
                            break;
                        }
            
-          @@ -422,9 +700,10 @@ void Gpu::scanline256() {
+          @@ -422,9 +711,10 @@ void Gpu::scanline256() {
                            }
            
                            // Choose from 2D engine A or the 3D engine
@@ -949,7 +964,7 @@ jobs:
            
                            // Get the VRAM source address for the current scanline
                            uint32_t readOffset = ((dispCapCnt & 0x0C000000) >> 11) + vCount * width * 2;
-          @@ -434,10 +713,12 @@ void Gpu::scanline256() {
+          @@ -434,10 +724,12 @@ void Gpu::scanline256() {
                            uint8_t evb = std::min((dispCapCnt >> 8) & 0x1F, 16U);
            
                            // Copy a scanline to memory
@@ -963,7 +978,7 @@ jobs:
            
                                // Blend the color values
                                uint8_t r = std::min((((c1 >> 0) & 0x1F) * eva + ((c2 >> 0) & 0x1F) * evb) / 16, 31);
-          @@ -445,15 +726,27 @@ void Gpu::scanline256() {
+          @@ -445,15 +737,27 @@ void Gpu::scanline256() {
                                uint8_t b = std::min((((c1 >> 10) & 0x1F) * eva + ((c2 >> 10) & 0x1F) * evb) / 16, 31);
            
                                uint16_t color = BIT(15) | (b << 10) | (g << 5) | r;
@@ -991,7 +1006,7 @@ jobs:
                        }
                    }
                }
-          @@ -527,10 +820,25 @@ void Gpu::scanline355() {
+          @@ -527,10 +831,25 @@ void Gpu::scanline355() {
                            memset(buffers.framebuffer, 0, 256 * 192 * 2 * sizeof(uint32_t));
                        }
            
@@ -1020,7 +1035,7 @@ jobs:
                            buffers.top3D = (powCnt1 & BIT(15));
                        }
            
-          @@ -545,6 +853,10 @@ void Gpu::scanline355() {
+          @@ -545,6 +864,10 @@ void Gpu::scanline355() {
                    if (frames++ >= Settings::frameskip)
                        frames = 0;
            
@@ -1031,7 +1046,7 @@ jobs:
                    // Apply cheats and stop execution in case the frontend needs to do things
                    core->actionReplay.applyCheats();
                    core->endFrame();
-          @@ -602,6 +914,7 @@ void Gpu::scanline355() {
+          @@ -602,6 +925,7 @@ void Gpu::scanline355() {
            }
            
            void Gpu::drawGbaThreaded() {
@@ -1039,7 +1054,7 @@ jobs:
                while (running.load()) {
                    // Wait until the next scanline should start
                    while (drawing.load() != 1) {
-          @@ -618,6 +931,7 @@ void Gpu::drawGbaThreaded() {
+          @@ -618,6 +942,7 @@ void Gpu::drawGbaThreaded() {
            }
            
            void Gpu::drawThreaded() {
@@ -1848,26 +1863,24 @@ jobs:
                void drawObjPixel(int line, int x, uint32_t pixel, int8_t priority);
            
           diff --git a/src/gpu_3d.cpp b/src/gpu_3d.cpp
-          index 4b1a0aa..510a198 100644
+          index 4b1a0aa..90d1553 100644
           --- a/src/gpu_3d.cpp
           +++ b/src/gpu_3d.cpp
-          @@ -17,6 +17,11 @@
+          @@ -17,6 +17,10 @@
                along with NooDS. If not, see <https://www.gnu.org/licenses/>.
            */
            
           +#include <algorithm>
           +#include <cmath>
           +#include <cstdint>
-          +#include <cstdio>
           +#include <cstdlib>
            #include <cstring>
            #include "core.h"
            
-          @@ -44,6 +49,33 @@ Vector Vector::operator*(Matrix &mtx) {
+          @@ -44,6 +48,32 @@ Vector Vector::operator*(Matrix &mtx) {
                return result;
            }
            
-          +bool Gpu3D::wsDebug = false;
           +
           +static bool isNormalProjection(Matrix &mtx) {
           +    // Check if a projection matrix is for a normal 4:3 view, from how much it scales view X and Y into clip space
@@ -1897,7 +1910,7 @@ jobs:
            Vertex Vertex::operator*(Matrix &mtx) {
                // Multiply a vertex with a matrix
                Vertex result = *this;
-          @@ -188,6 +220,19 @@ void Gpu3D::loadState(MemFile &file) {
+          @@ -188,6 +218,19 @@ void Gpu3D::loadState(MemFile &file) {
                polygonsIn = polygons1;
                polygonsOut = polygons2;
            
@@ -1917,7 +1930,7 @@ jobs:
                // Reset the FIFO and refill it with loaded entries
                fifo.clear();
                uint32_t count;
-          @@ -388,23 +433,42 @@ void Gpu3D::runCommands() {
+          @@ -388,23 +431,42 @@ void Gpu3D::runCommands() {
            
            void Gpu3D::processVertices() {
                // Scale the viewport based on the high-res 3D setting
@@ -1969,7 +1982,7 @@ jobs:
                }
            
                // Count vertices as processed and update the viewport
-          @@ -437,6 +501,14 @@ void Gpu3D::swapBuffers() {
+          @@ -437,6 +499,14 @@ void Gpu3D::swapBuffers() {
                            p->wShift -= 4;
                }
            
@@ -1984,7 +1997,7 @@ jobs:
                // Swap the vertex buffers
                SWAP(verticesOut, verticesIn);
                vertexCountOut = vertexCountIn;
-          @@ -447,6 +519,7 @@ void Gpu3D::swapBuffers() {
+          @@ -447,6 +517,7 @@ void Gpu3D::swapBuffers() {
                SWAP(polygonsOut, polygonsIn);
                polygonCountOut = polygonCountIn;
                polygonCountIn = 0;
@@ -1992,7 +2005,7 @@ jobs:
            
                // Invalidate the 3D so a new frame is drawn
                core->gpu.invalidate3D();
-          @@ -461,6 +534,337 @@ void Gpu3D::swapBuffers() {
+          @@ -461,6 +532,179 @@ void Gpu3D::swapBuffers() {
                }
            }
            
@@ -2023,17 +2036,6 @@ jobs:
           +    }
           +    depth.projKey = projKey;
           +    depth.plain = !(beginAttr & 0xF) && !(beginAttr & BIT(15)); // no lights, no fog
-          +
-          +    if (wsDebug) {
-          +        // Keep what the debug info shows about the polygon
-          +        PolyDebug &d = polyDebug(polygonsIn)[polygonCountIn];
-          +        d.projX = projection.data[0];
-          +        d.projY = projection.data[5];
-          +        d.persp = (projection.data[11] != 0);
-          +        d.flat = flat;
-          +        d.w = vertices[0].w;
-          +        d.attr = beginAttr;
-          +    }
           +
           +    if (!flat)
           +        return flags | DEPTHS;
@@ -2134,8 +2136,6 @@ jobs:
           +            ((flags[i] & NORMAL_VIEW) || (world && ((flags[i] & FLAT_BOX) || near[i])));
           +        wide |= !normal[i];
           +    }
-          +    if (wsDebug && Settings::widescreen2D && scaleIn)
-          +        debugPolygons(flags, normal, world, near);
           +
           +    // Without polygons there's nothing to go by, so keep the last frame's choice
           +    if (polygonCountIn > 0)
@@ -2182,155 +2182,10 @@ jobs:
           +    }
           +}
           +
-          +void Gpu3D::debugPolygons(uint8_t *flags, uint8_t *normal, bool world, const uint8_t *near) {
-          +    // Widescreen cheat mode debug info (temporary): in a frame where most polygons are the same as the frame before
-          +    // (so the camera is still) but some are new (something just popped up, like a message box opening), sort the new ones
-          +    // into groups drawn the same way (view, depth, texture format and attributes), whatever their shape or size.
-          +    // Over the next half second, keep the three widest groups, then put out a line about each:
-          +    // n: how many, mw: the widest one's width, x/y: the area they cover, P/O: perspective or not, then the view's
-          +    // X and Y scale (4096 is 1.0), f: all at one depth, v: the widest one's corners, b: all box-shaped on the screen,
-          +    // t: the widest one's texture format, address and size, a: attributes, w: the nearest and farthest corners'
-          +    // depths (in whole units), c: the widest one's flags (1 normal view, 2 depths, 4 flat box, 8 wide capture
-          +    // texture, 16 near the camera), W: the frame has a world, N: how many of them keep their normal shape
-          +    PolyDebug *debug = polyDebug(polygonsIn);
-          +    int now = debugFrame & 1, last = now ^ 1;
-          +    debugFrame++;
-          +
-          +    struct Group {
-          +        uint64_t sig;
-          +        int count, widest, maxWidth, x0, x1, y0, y1, normals;
-          +        int32_t wMin, wMax;
-          +        bool box;
-          +    };
-          +    static Group groups[32];
-          +    static int16_t rects[2048][4];
-          +    static bool fresh[2048], boxed[2048];
-          +    int groupCount = 0, newCount = 0, count = 0;
-          +
-          +    for (int i = 0; i < polygonCountIn; i++) {
-          +        _Polygon *p = &polygonsIn[i];
-          +        fresh[i] = false;
-          +        int32_t minX = INT32_MAX, maxX = INT32_MIN, minY = INT32_MAX, maxY = INT32_MIN;
-          +        for (int j = 0; j < p->size; j++) {
-          +            int v = p->vertices + j;
-          +            if (v >= vertexCountIn) continue;
-          +            minX = std::min(minX, verticesIn[v].x);
-          +            maxX = std::max(maxX, verticesIn[v].x);
-          +            minY = std::min(minY, verticesIn[v].y);
-          +            maxY = std::max(maxY, verticesIn[v].y);
-          +        }
-          +        if (minX > maxX) continue;
-          +
-          +        bool box = true;
-          +        for (int j = 0; j < p->size && box; j++) {
-          +            int v = p->vertices + j;
-          +            if (v >= vertexCountIn) continue;
-          +            box = (verticesIn[v].x - minX <= scaleIn || maxX - verticesIn[v].x <= scaleIn) &&
-          +                  (verticesIn[v].y - minY <= scaleIn || maxY - verticesIn[v].y <= scaleIn);
-          +        }
-          +        boxed[i] = box;
-          +        rects[i][0] = minX / scaleIn;
-          +        rects[i][1] = maxX / scaleIn;
-          +        rects[i][2] = minY / scaleIn;
-          +        rects[i][3] = maxY / scaleIn;
-          +
-          +        // Count it as new if no polygon the frame before covered the same area
-          +        uint64_t key = (uint64_t)(uint16_t)rects[i][0] | ((uint64_t)(uint16_t)rects[i][1] << 16) |
-          +                       ((uint64_t)(uint16_t)rects[i][2] << 32) | ((uint64_t)(uint16_t)rects[i][3] << 48);
-          +        debugKeys[now][count++] = key;
-          +        fresh[i] = !std::binary_search(debugKeys[last], debugKeys[last] + debugKeyCount[last], key);
-          +        newCount += fresh[i];
-          +    }
-          +    // Go by frames where most of the polygons from the frame before are still there, unmoved
-          +    std::sort(debugKeys[now], debugKeys[now] + count);
-          +    bool still = (debugKeyCount[last] > 0 && newCount > 0 && (count - newCount) * 10 >= debugKeyCount[last] * 7);
-          +    debugKeyCount[now] = count;
-          +
-          +    if (still) {
-          +        for (int i = 0; i < polygonCountIn; i++) {
-          +            if (!fresh[i]) continue;
-          +            PolyDebug &d = debug[i];
-          +            uint64_t sig = 0xCBF29CE484222325ULL;
-          +            const uint32_t parts[] = { d.attr, polygonsIn[i].textureFmt, d.persp, d.flat, (uint32_t)d.projX, (uint32_t)d.projY };
-          +            for (uint32_t part: parts)
-          +                sig = (sig ^ part) * 0x100000001B3ULL;
-          +            int g = 0;
-          +            while (g < groupCount && groups[g].sig != sig) g++;
-          +            if (g == groupCount) {
-          +                if (groupCount == 32) continue;
-          +                groups[g] = { sig, 0, i, -1, INT32_MAX, INT32_MIN, INT32_MAX, INT32_MIN, 0, INT32_MAX, INT32_MIN, true };
-          +                groupCount++;
-          +            }
-          +            Group &gr = groups[g];
-          +            int width = rects[i][1] - rects[i][0];
-          +            gr.count++;
-          +            gr.normals += normal[i];
-          +            gr.wMin = std::min(gr.wMin, polygonDepths(polygonsIn)[i].wMin);
-          +            gr.wMax = std::max(gr.wMax, polygonDepths(polygonsIn)[i].wMax);
-          +            gr.box &= boxed[i];
-          +            gr.x0 = std::min<int>(gr.x0, rects[i][0]);
-          +            gr.x1 = std::max<int>(gr.x1, rects[i][1]);
-          +            gr.y0 = std::min<int>(gr.y0, rects[i][2]);
-          +            gr.y1 = std::max<int>(gr.y1, rects[i][3]);
-          +            if (width > gr.maxWidth) {
-          +                gr.maxWidth = width;
-          +                gr.widest = i;
-          +            }
-          +        }
-          +    }
-          +
-          +    // Keep the widest groups seen over the window, at least 16 pixels across, one line each
-          +    for (int g = 0; g < groupCount; g++) {
-          +        Group &gr = groups[g];
-          +        int width = gr.x1 - gr.x0;
-          +        if (width < 16) continue;
-          +
-          +        int slot = -1;
-          +        for (int k = 0; k < debugBestCount; k++)
-          +            if (debugBestSig[k] == gr.sig) slot = k;
-          +        if (slot >= 0 && width <= debugBestWidth[slot]) continue;
-          +        if (slot < 0) {
-          +            if (debugBestCount < DEBUG_LINES) {
-          +                slot = debugBestCount++;
-          +            }
-          +            else {
-          +                slot = 0;
-          +                for (int k = 1; k < DEBUG_LINES; k++)
-          +                    if (debugBestWidth[k] < debugBestWidth[slot]) slot = k;
-          +                if (width <= debugBestWidth[slot]) continue;
-          +            }
-          +        }
-          +
-          +        int i = gr.widest;
-          +        _Polygon *p = &polygonsIn[i];
-          +        PolyDebug &d = debug[i];
-          +        debugBestSig[slot] = gr.sig;
-          +        debugBestWidth[slot] = width;
-          +        snprintf(debugBestText[slot], sizeof(debugBestText[slot]),
-          +                 "WS n%d mw%d x%d-%d y%d-%d %c x%d y%d f%d v%d b%d t%d@%05X %dx%d a%08X w%d-%d c%d W%d N%d",
-          +                 gr.count, gr.maxWidth, gr.x0, gr.x1, gr.y0, gr.y1, d.persp ? 'P' : 'O', (int)d.projX, (int)d.projY,
-          +                 d.flat, p->size, gr.box, p->textureFmt, p->textureAddr, p->sizeS, p->sizeT, d.attr,
-          +                 (int)(gr.wMin / 4096), (int)((gr.wMax + 4095) / 4096), flags[i] | (near[i] ? 16 : 0), world, gr.normals);
-          +        if (debugWindow == 0) debugWindow = 30;
-          +    }
-          +
-          +    if (debugWindow > 0 && --debugWindow == 0) {
-          +        // Put out the widest first
-          +        int order[DEBUG_LINES];
-          +        for (int k = 0; k < debugBestCount; k++) order[k] = k;
-          +        std::sort(order, order + debugBestCount, [this](int a, int b) { return debugBestWidth[a] > debugBestWidth[b]; });
-          +        debugLines = debugBestCount;
-          +        for (int k = 0; k < debugBestCount; k++)
-          +            memcpy(debugText[k], debugBestText[order[k]], sizeof(debugText[k]));
-          +        debugCount++;
-          +        debugBestCount = 0;
-          +    }
-          +}
-          +
            void Gpu3D::addVertex() {
                // Set the new vertex
                if (vertexCountIn >= 6144) return;
-          @@ -486,6 +890,9 @@ void Gpu3D::addVertex() {
+          @@ -486,6 +730,9 @@ void Gpu3D::addVertex() {
                if (clipDirty) {
                    clip = coordinate * projection;
                    clipDirty = false;
@@ -2340,7 +2195,7 @@ jobs:
                }
            
                // Transform the vertex
-          @@ -661,6 +1068,7 @@ void Gpu3D::addPolygon() {
+          @@ -661,6 +908,7 @@ void Gpu3D::addPolygon() {
                polygonsIn[polygonCountIn] = savedPolygon;
                polygonsIn[polygonCountIn].crossed = (polygonType == 3 && !clip);
                polygonsIn[polygonCountIn].paletteAddr <<= 4 - (savedPolygon.textureFmt == 2);
@@ -2348,7 +2203,7 @@ jobs:
            
                // Move to the next polygon
                polygonCountIn++;
-          @@ -1291,6 +1699,7 @@ void Gpu3D::beginVtxsCmd(uint32_t param) {
+          @@ -1291,6 +1539,7 @@ void Gpu3D::beginVtxsCmd(uint32_t param) {
                savedPolygon.alpha = ((polygonAttr & 0x001F0000) >> 16) * 2;
                if (savedPolygon.alpha > 0) savedPolygon.alpha++;
                savedPolygon.id = (polygonAttr & 0x3F000000) >> 24;
@@ -2356,7 +2211,7 @@ jobs:
            }
            
            void Gpu3D::swapBuffersCmd(uint32_t param) {
-          @@ -1339,6 +1748,9 @@ void Gpu3D::boxTestCmd(std::vector<uint32_t> &params) {
+          @@ -1339,6 +1588,9 @@ void Gpu3D::boxTestCmd(std::vector<uint32_t> &params) {
                if (clipDirty) {
                    clip = coordinate * projection;
                    clipDirty = false;
@@ -2366,7 +2221,7 @@ jobs:
                }
            
                // Get the transformed vertices of the box
-          @@ -1393,6 +1805,9 @@ void Gpu3D::posTestCmd(std::vector<uint32_t> &params) {
+          @@ -1393,6 +1645,9 @@ void Gpu3D::posTestCmd(std::vector<uint32_t> &params) {
                if (clipDirty) {
                    clip = coordinate * projection;
                    clipDirty = false;
@@ -2376,7 +2231,7 @@ jobs:
                }
            
                // Multiply the vertex with the clip matrix and set the result
-          @@ -1741,6 +2156,9 @@ uint32_t Gpu3D::readClipMtxResult(int index) {
+          @@ -1741,6 +1996,9 @@ uint32_t Gpu3D::readClipMtxResult(int index) {
                if (clipDirty) {
                    clip = coordinate * projection;
                    clipDirty = false;
@@ -2387,10 +2242,10 @@ jobs:
            
                // Read from one of the CLIPMTX_RESULT registers
           diff --git a/src/gpu_3d.h b/src/gpu_3d.h
-          index 3ce700d..cc5a1af 100644
+          index 3ce700d..2fdd196 100644
           --- a/src/gpu_3d.h
           +++ b/src/gpu_3d.h
-          @@ -97,6 +97,22 @@ public:
+          @@ -97,6 +97,15 @@ public:
                uint16_t polygonCountOut = 0;
                uint16_t vertexCountOut = 0;
            
@@ -2403,17 +2258,10 @@ jobs:
           +    // A frame with only 3D drawn for a normal 4:3 view is drawn at the normal width, at its normal shape
           +    bool wideOut = false;
           +
-          +    // Widescreen cheat mode debug info (temporary, for working out how a game draws its 3D): when on, up to three lines
-          +    // about the widest groups of polygons that popped up lately, counting up each time there are new ones
-          +    static bool wsDebug;
-          +    const char *getWsDebug(int line) { return debugText[line]; }
-          +    int getWsDebugLines() { return debugLines; }
-          +    uint32_t getWsDebugCount() { return debugCount; }
-          +
                Gpu3D(Core *core): core(core) {}
                void saveState(MemFile &file);
                void loadState(MemFile &file);
-          @@ -153,6 +169,8 @@ public:
+          @@ -153,6 +162,8 @@ public:
                void writeGxStat(uint32_t mask, uint32_t value);
            
            private:
@@ -2422,7 +2270,7 @@ jobs:
                Core *core;
            
                GXState state = GX_IDLE;
-          @@ -182,6 +200,55 @@ private:
+          @@ -182,6 +193,38 @@ private:
                _Polygon *polygonsIn = polygons1;
                uint16_t polygonCountIn = 0;
            
@@ -2437,24 +2285,7 @@ jobs:
           +    // with its normal one, for when the frame turns out to have 3D drawn for a wide view
           +    int32_t wideX[6144] = {};
           +
-          +    // Widescreen cheat mode debug info (temporary): about the groups of polygons that popped up lately
-          +    struct PolyDebug {
-          +        int32_t projX = 0, projY = 0; // the projection's X and Y scale (1.0 is 4096)
-          +        int32_t w = 0; // the first vertex's W (its depth, in perspective)
-          +        uint32_t attr = 0; // the polygon attributes it was drawn with
-          +        bool persp = false, flat = false;
-          +    };
-          +    PolyDebug debug1[2048], debug2[2048];
-          +    PolyDebug *polyDebug(_Polygon *polygons) { return (polygons == polygons1) ? debug1 : debug2; }
           +    uint32_t beginAttr = 0; // the polygon attributes the polygons being added were begun with
-          +    uint64_t debugKeys[2][2048] = {};
-          +    int debugKeyCount[2] = {}, debugFrame = 0, debugWindow = 0, debugLines = 0, debugBestCount = 0;
-          +    static const int DEBUG_LINES = 3;
-          +    uint64_t debugBestSig[DEBUG_LINES] = {};
-          +    int debugBestWidth[DEBUG_LINES] = {};
-          +    char debugText[DEBUG_LINES][128] = {}, debugBestText[DEBUG_LINES][128] = {};
-          +    uint32_t debugCount = 0;
-          +    void debugPolygons(uint8_t *flags, uint8_t *normal, bool world, const uint8_t *near);
           +
           +    // Widescreen cheat mode: for each polygon, how it was drawn (see polygonFlags)
           +    enum : uint8_t { NORMAL_VIEW = BIT(0), DEPTHS = BIT(1), FLAT_BOX = BIT(2), WIDE_CAPTURE = BIT(3) };
@@ -3179,10 +3010,10 @@ jobs:
           +};
           diff --git a/src/libretro/auto_swap.h b/src/libretro/auto_swap.h
           new file mode 100644
-          index 0000000..b3c783b
+          index 0000000..855e6f6
           --- /dev/null
           +++ b/src/libretro/auto_swap.h
-          @@ -0,0 +1,420 @@
+          @@ -0,0 +1,639 @@
           +#pragma once
           +
           +// Auto Swap Screens: which screen to show in the main spot, from what the game does
@@ -3223,11 +3054,22 @@ jobs:
           +//   closing the X menu). The top screen dimming after a press means the action went to the bottom one, so other
           +//   changes on the top then (like a bar coming up with the dim) don't keep it from following the press there; and
           +//   the top screen lighting up after a press means the action came back to it, even if it wasn't seen dimming (like
-          +//   coming back from black already dimmed), so the press doesn't follow the bottom one then.
+          +//   coming back from black already dimmed), so the press doesn't follow the bottom one then, and goes back to the top.
+          +// - A press that only moved something small on the bottom screen (like a cursor in a list there, the screen still
+          +//   looking nearly the same) keeps the action there, even if the top screen answers it (like help text typing out
+          +//   there for each item). Both screens fading together after a press (like going into a menu's page) isn't either
+          +//   screen answering it. A dark screen fading changes only in its brighter places at first, so all of its change
+          +//   being a fade counts as it fading then, and dark colors only getting darker count as part of a fade to black.
+          +// - Both screens going blank (like going into a menu's page, or back out of it): remember how they looked before and
+          +//   which screen was in the main spot. When they come back looking the same (like back in the X menu after the
+          +//   trainer card or Options), show the same screen as then, with what was known about it then (like the top being
+          +//   dimmed, for going back to it when the menu closes). The main picture moving to the top screen meanwhile, with the
+          +//   bottom one in the main spot, waits until that's clear, so the top doesn't show for a moment.
           +
           +#include <algorithm>
           +#include <cstdint>
           +#include <cstring>
+          +#include <new>
           +
           +class AutoSwap
           +{
@@ -3245,7 +3087,7 @@ jobs:
           +  static constexpr float BUSY = 0.06f; // change each frame for the top screen to count as busy
           +  static constexpr float CALM = 0.1f; // how calm the bottom screen has to have been before a burst, compared to it
           +  static const int HOME_FRAMES = 10; // frames the bottom screen has to look like it did before to go back to the top
-          +  static const int PICTURE_CALM = 8; // frames the bottom screen has to be calm to remember how it looks
+          +  static const int PICTURE_CALM = 8; // frames a screen has to be calm to remember how it looks
           +  static const int BLANK_FRAMES = 8; // frames the bottom screen can be blank in the main spot while the top isn't
           +  static const int BLACKOUT_FRAMES = 60; // frames the top screen has to be back after being blank before that counts
           +  static const int BLANK_AFTER = 16; // frames after a screen was blank that something appearing still doesn't count
@@ -3257,269 +3099,409 @@ jobs:
           +  static constexpr float HOME_CHANGE = 0.05f; // share of the remembered still places that must change in between
           +  static constexpr float FADE_SHARE = 0.5f; // share of a screen changing in a fade for the fade to be left out
           +  static const int DIM_FRAMES = 3; // frames the top screen has to stay calm after getting darker to count as dimmed
+          +  static constexpr float FADE_SOME = 0.05f; // share of a screen changing for a fade of all of that to count, for that
+          +  static constexpr float FADE_MOST = 0.9f; // share of the change that has to be the fade then
+          +  static constexpr float CURSOR_REACT = 0.01f; // total change beyond usual on the bottom screen after a press, for a cursor
+          +  static constexpr float CURSOR_SHARE = 0.25f; // most of its places still at the press that a cursor moving changes
+          +  static const int SCENES = 4; // how many times to remember how the screens looked before both went blank
+          +  static const int SCENE_FRAMES = 45; // frames after they come back to look for them looking like that again
+          +  static constexpr float SCENE_SAME = 0.75f; // share of each screen's remembered still places that must be the same
           +
           +  void reset()
           +  {
-          +    *this = AutoSwap();
+          +    // Built again in place (it's too big for a copy on the stack), and only if it was used since
+          +    if (!fresh)
+          +    {
+          +      this->~AutoSwap();
+          +      new (this) AutoSwap();
+          +    }
           +  }
           +
           +  // Update for a frame: how much of each screen changed (0 top, 1 bottom; the share of pixels, 0 to 1), how
           +  // much of it changed in places that usually stay still, how much just stopped changing, how much is one flat
-          +  // color, and how much changed in a fade with which way it went (-1 darker, 1 brighter), the bottom screen's
-          +  // sampled pixels (64x48) with whether each changed in each of the last frames (the newest in the lowest bit),
-          +  // whether a button was newly pressed, whether the main picture is on the top screen, and whether to follow the
-          +  // action or only the main picture. Returns whether the bottom screen should be in the main spot.
+          +  // color, and how much changed in a fade with which way it went (-1 darker, 1 brighter), each screen's sampled
+          +  // pixels (64x48) with whether each changed in each of the last frames (the newest in the lowest bit), whether a
+          +  // button was newly pressed, and whether the main picture is on the top screen. Returns whether the bottom screen
+          +  // should be in the main spot.
           +  bool update(const float change[2], const float stillChange[2], const float settled[2], const float blank[2],
-          +              const float fade[2], const int fadeDirection[2], const uint32_t *bottomSamples,
-          +              const uint64_t *bottomChanges, bool newPress, bool mainTop, bool followAction)
+          +              const float fade[2], const int fadeDirection[2], const uint32_t *topSamples, const uint64_t *topChanges,
+          +              const uint32_t *bottomSamples, const uint64_t *bottomChanges, bool newPress, bool mainTop)
           +  {
-          +    bool decided = false, want = bottom, followed = false, backHome = false;
+          +    fresh = false;
+          +    bool decided = false, want = bottom, followed = false, backHome = false, mainDecided = false;
+          +    const Scene *restored = nullptr;
           +
           +    // The screen with the main picture
           +    if (mainTop != lastMainTop || age == 0)
           +    {
           +      lastMainTop = mainTop;
           +      settle = 0;
+          +      mainHeld = false;
           +    }
           +    else if (settle < SETTLE_FRAMES && ++settle == SETTLE_FRAMES)
           +    {
-          +      decided = true;
+          +      decided = mainDecided = true;
           +      want = !mainTop;
           +    }
           +
-          +    if (followAction)
+          +    // Leave out a fade over most of a screen, keeping only what changed apart from it (in still places, about the
+          +    // same share of it)
+          +    float moved[2], movedStill[2];
+          +    for (int s = 0; s < 2; s++)
           +    {
-          +      // Leave out a fade over most of a screen, keeping only what changed apart from it (in still places, about the
-          +      // same share of it)
-          +      float moved[2], movedStill[2];
-          +      for (int s = 0; s < 2; s++)
-          +      {
-          +        moved[s] = (fade[s] >= FADE_SHARE) ? std::max(0.0f, change[s] - fade[s]) : change[s];
-          +        movedStill[s] = (change[s] > 0) ? stillChange[s] * moved[s] / change[s] : 0;
-          +      }
+          +      moved[s] = (fade[s] >= FADE_SHARE) ? std::max(0.0f, change[s] - fade[s]) : change[s];
+          +      movedStill[s] = (change[s] > 0) ? stillChange[s] * moved[s] / change[s] : 0;
+          +    }
           +
-          +      // How much each screen changed beyond what it usually does, either way
-          +      float busyExcess = 0, excess[2];
-          +      for (int s = 0; s < 2; s++)
-          +      {
-          +        float overall = std::max(0.0f, moved[s] - std::max(quick[s].most, slow[s].most) - NOISE);
-          +        float inStill = std::max(0.0f, movedStill[s] - std::max(stillQuick[s].most, stillSlow[s].most) - NOISE);
-          +        excess[s] = std::max(overall, inStill);
-          +        if (s == 0)
-          +          busyExcess = overall;
-          +      }
-          +      float settledExcess = settled[1] - std::max(settledQuick.most, settledSlow.most) - NOISE;
-          +      bool coveredThen = (bottomHits >> 6) & 7; // the bottom changed more than usual 7 to 9 frames ago
-          +      float appearExcess = std::max(excess[1], coveredThen ? settledExcess : 0.0f);
-          +      bottomHits = (bottomHits << 1) | (excess[1] > 0);
-          +      bool topBlank = (blank[0] >= BLANK), bottomBlank = (blank[1] >= BLANK);
-          +      sinceBlank[0] = topBlank ? 0 : std::min(sinceBlank[0] + 1, 1000);
-          +      sinceBlank[1] = bottomBlank ? 0 : std::min(sinceBlank[1] + 1, 1000);
+          +    // How much each screen changed beyond what it usually does, either way
+          +    float busyExcess = 0, excess[2];
+          +    for (int s = 0; s < 2; s++)
+          +    {
+          +      float overall = std::max(0.0f, moved[s] - std::max(quick[s].most, slow[s].most) - NOISE);
+          +      float inStill = std::max(0.0f, movedStill[s] - std::max(stillQuick[s].most, stillSlow[s].most) - NOISE);
+          +      excess[s] = std::max(overall, inStill);
+          +      if (s == 0)
+          +        busyExcess = overall;
+          +    }
+          +    float settledExcess = settled[1] - std::max(settledQuick.most, settledSlow.most) - NOISE;
+          +    bool coveredThen = (bottomHits >> 6) & 7; // the bottom changed more than usual 7 to 9 frames ago
+          +    float appearExcess = std::max(excess[1], coveredThen ? settledExcess : 0.0f);
+          +    bottomHits = (bottomHits << 1) | (excess[1] > 0);
+          +    bool topBlank = (blank[0] >= BLANK), bottomBlank = (blank[1] >= BLANK);
+          +    sinceBlank[0] = topBlank ? 0 : std::min(sinceBlank[0] + 1, 1000);
+          +    sinceBlank[1] = bottomBlank ? 0 : std::min(sinceBlank[1] + 1, 1000);
           +
-          +      // The top screen dimming: getting darker all over, then staying calm without going blank; and lighting up again
-          +      bool topFade = (fade[0] >= FADE_SHARE), lit = false;
-          +      if (topFade && fadeDirection[0] < 0)
-          +      {
-          +        dimming = true;
-          +        dimCalm = 0;
-          +      }
-          +      else if (topFade && fadeDirection[0] > 0)
-          +      {
-          +        lit = dimmed || dimming;
-          +        dimmed = dimming = false;
-          +      }
-          +      else if (dimming && !topBlank && moved[0] < 0.02f && ++dimCalm >= DIM_FRAMES)
-          +      {
-          +        dimmed = true;
-          +        dimming = false;
-          +      }
-          +      if (topBlank || moved[0] >= 0.5f) // blank, or a new picture
-          +        dimmed = dimming = false;
-          +      if (lit)
-          +        litWatch = WATCH_FRAMES;
-          +      else if (litWatch > 0)
-          +        litWatch--;
+          +    // The top screen dimming: getting darker all over, then staying calm without going blank; and lighting up again
+          +    bool topFade = (fade[0] >= FADE_SHARE), lit = false;
+          +    if (topFade && fadeDirection[0] < 0)
+          +    {
+          +      dimming = true;
+          +      dimCalm = 0;
+          +    }
+          +    else if (topFade && fadeDirection[0] > 0)
+          +    {
+          +      lit = dimmed || dimming;
+          +      dimmed = dimming = false;
+          +    }
+          +    else if (dimming && !topBlank && moved[0] < 0.02f && ++dimCalm >= DIM_FRAMES)
+          +    {
+          +      dimmed = true;
+          +      dimming = false;
+          +    }
+          +    if (topBlank || moved[0] >= 0.5f) // blank, or a new picture
+          +      dimmed = dimming = false;
+          +    if (lit)
+          +      litWatch = WATCH_FRAMES;
+          +    else if (litWatch > 0)
+          +      litWatch--;
           +
-          +      if (newPress)
-          +      {
-          +        watch = WATCH_FRAMES;
-          +        react[0] = react[1] = 0;
-          +        pressDim = pressLit = false;
-          +        afterPress = AFTER_FRAMES;
-          +        topHits = bottomQuiet = 0;
-          +      }
+          +    if (newPress)
+          +    {
+          +      watch = WATCH_FRAMES;
+          +      react[0] = react[1] = 0;
+          +      pressDim = pressLit = false;
+          +      afterPress = AFTER_FRAMES;
+          +      topHits = bottomQuiet = 0;
           +
-          +      if (age < WARMUP_FRAMES)
+          +      // How the bottom screen looks when the button is pressed, in the places that were still then
+          +      memcpy(pressPicture, bottomSamples, sizeof(pressPicture));
+          +      memset(pressStill, 0, sizeof(pressStill));
+          +      pressCount = 0;
+          +      for (int i = 0; i < SAMPLES; i++)
           +      {
-          +        watch = 0;
+          +        if (bottomChanges[i] & 0xFFFF) continue; // changed in the last 16 frames
+          +        pressStill[i / 64] |= (uint64_t)1 << (i % 64);
+          +        pressCount++;
           +      }
-          +      else if (watch > 0)
-          +      {
-          +        // After a new button press, watch which screen reacts, deciding early if it's clear. The top screen dimming
-          +        // means the action went to the bottom one (like a menu opening there), so what else changes on the top then
-          +        // (like a bar coming up with it) doesn't count against the bottom
-          +        react[0] += excess[0];
-          +        react[1] += excess[1];
-          +        pressDim |= (topFade && fadeDirection[0] < 0);
-          +        pressLit |= (topFade && fadeDirection[0] > 0 && sinceBlank[0] > BLANK_AFTER);
-          +        float topReact = pressDim ? 0.0f : react[0];
-          +        if (--watch == 0 || react[0] > REACT * 4 || react[1] > REACT * 4)
-          +        {
-          +          bool reacted = true;
-          +          // Not for the bottom screen just going blank, or with the top one lighting up again (whether or not it
-          +          // was seen dimming, like when it came back from black already dimmed)
-          +          if (react[1] >= REACT && topReact < react[1] / 4 && !bottomBlank && litWatch == 0 && !pressLit)
-          +            want = true;
-          +          else if (react[0] >= REACT && react[1] < react[0] / 4)
-          +            want = false;
-          +          else
-          +            reacted = false;
+          +      pressBottom = 0;
+          +    }
           +
-          +          if (reacted)
-          +          {
-          +            decided = followed = true;
-          +            watch = 0;
-          +          }
-          +        }
-          +        burst = 0;
-          +      }
-          +      else if (hold == 0)
-          +      {
-          +        // Something appearing on the bottom screen: a short burst of change there while the top one is calm,
-          +        // after the bottom one was calm (compared to the burst), counted once it's calm again for a few frames
-          +        // (changing no more than it did right before)
-          +        if (appearExcess > 0 || burst > 0)
-          +        {
-          +          if (burst == 0)
-          +          {
-          +            calmBefore = recent;
-          +            changeBefore = *std::max_element(lastChange, lastChange + 8);
-          +            blankBefore = (sinceBlank[1] <= BLANK_AFTER);
-          +            topBlankSeen = false;
-          +          }
-          +          burst++;
-          +          topBlankSeen |= (sinceBlank[0] <= BLANK_AFTER);
-          +          calmFor = (appearExcess > 0 || moved[1] > changeBefore + NOISE * 2) ? 0 : calmFor + 1;
-          +          burstSum[0] += excess[0];
-          +          burstSum[1] += appearExcess;
-          +          int frames = burst - calmFor;
-          +          if (frames > BURST_FRAMES)
-          +          {
-          +            // Too long for something appearing (like a new moving background): start over
-          +            burst = 0;
-          +          }
-          +          else if (calmFor == CALM_AFTER)
-          +          {
-          +            if (burstSum[1] > APPEAR && burstSum[0] < burstSum[1] / 4 && calmBefore < burstSum[1] / frames * CALM &&
-          +                !blankBefore && !topBlankSeen && !bottomBlank)
-          +              decided = followed = true, want = true;
-          +            burst = 0;
-          +          }
-          +        }
-          +        if (burst == 0)
-          +          burstSum[0] = burstSum[1] = calmFor = 0;
+          +    // Both screens fading the same way together, or both blank, like going into or out of a menu's page: that's the game
+          +    // moving on to something else, not one screen answering the press, so stop watching what the press did. A dark
+          +    // screen fading only changes in its brighter places at first, so all its change being a fade counts too then
+          +    bool bothBlank = topBlank && bottomBlank, fading[2];
+          +    for (int s = 0; s < 2; s++)
+          +      fading[s] = fade[s] >= FADE_SHARE || (change[s] >= FADE_SOME && fade[s] >= change[s] * FADE_MOST);
+          +    if (bothBlank || (fading[0] && fading[1] && fadeDirection[0] == fadeDirection[1]))
+          +      watch = afterPress = 0;
           +
-          +        // The top screen busy for a while (changing a lot overall, not just in new places) with the bottom one
-          +        // much calmer
-          +        busy = (busyExcess > BUSY && excess[1] < busyExcess / 4) ? busy + 1 : 0;
-          +        if (busy >= BUSY_FRAMES)
-          +          decided = true, want = false;
-          +      }
+          +    // The main picture moving to the top screen while both screens are blank, or just back, with the bottom screen in
+          +    // the main spot: hold that until it's clear whether they came back looking like they did before going black with
+          +    // the bottom one in the main spot (like back in a menu from one of its pages), so the top doesn't show for a moment
+          +    if (mainDecided && !want && bottom && (bothBlank || sceneWatch > 0))
+          +    {
+          +      for (const Scene &sc : scenes)
+          +        mainHeld |= (sc.used && sc.bottom);
+          +      if (mainHeld)
+          +        decided = false;
+          +    }
           +
-          +      // After a press with the bottom screen in the main spot, follow the action on to the top one if the bottom one
-          +      // goes quiet while the top one keeps doing something new (like text coming up there once a move is picked)
-          +      if (afterPress > 0)
+          +    // A press that only moved something small on the bottom screen, like a cursor in a list there: it changed more
+          +    // than usual since the press, but still looks nearly like it did then. The action stays on the bottom screen
+          +    // then, even if the top one does something in answer, like help text typing out there for each item
+          +    bool cursorMove = false;
+          +    if (afterPress > 0 || watch > 0)
+          +    {
+          +      pressBottom += excess[1];
+          +      int diff = 0;
+          +      for (int i = 0; i < SAMPLES; i++)
+          +        diff += ((pressStill[i / 64] >> (i % 64)) & 1) && bottomSamples[i] != pressPicture[i];
+          +      cursorMove = pressBottom >= CURSOR_REACT && pressCount >= SAMPLES / 4 && diff <= pressCount * CURSOR_SHARE;
+          +    }
+          +
+          +    if (age < WARMUP_FRAMES)
+          +    {
+          +      watch = 0;
+          +    }
+          +    else if (watch > 0)
+          +    {
+          +      // After a new button press, watch which screen reacts, deciding early if it's clear. The top screen dimming
+          +      // means the action went to the bottom one (like a menu opening there), so what else changes on the top then
+          +      // (like a bar coming up with it) doesn't count against the bottom
+          +      react[0] += excess[0];
+          +      react[1] += excess[1];
+          +      pressDim |= (topFade && fadeDirection[0] < 0);
+          +      pressLit |= (topFade && fadeDirection[0] > 0 && sinceBlank[0] > BLANK_AFTER);
+          +      float topReact = pressDim ? 0.0f : react[0];
+          +      if (--watch == 0 || react[0] > REACT * 4 || react[1] > REACT * 4)
           +      {
-          +        afterPress--;
-          +        // Count even a little change in places on the top screen that usually stay still (like text coming up a
-          +        // letter at a time, which is less than the usual noise)
-          +        float usualStill = std::max(stillQuick[0].most, stillSlow[0].most);
-          +        topHits = (topHits << 1) | (movedStill[0] > usualStill + LITTLE || excess[0] > 0);
-          +        bottomQuiet = (bottomQuiet << 1) | (excess[1] > 0);
-          +        int hits = 0, noisy = 0;
-          +        for (int i = 0; i < QUIET_FRAMES; i++)
-          +        {
-          +          hits += (topHits >> i) & 1;
-          +          noisy += (bottomQuiet >> i) & 1;
-          +        }
-          +        int since = AFTER_FRAMES - afterPress; // frames since the press
-          +        if (bottom && mainTop && age >= WARMUP_FRAMES && since >= QUIET_FRAMES && noisy <= 1 && hits >= QUIET_FRAMES / 2)
-          +        {
-          +          decided = true;
+          +        bool reacted = true;
+          +        // Not for the bottom screen just going blank, or with the top one lighting up again (whether or not it
+          +        // was seen dimming, like when it came back from black already dimmed)
+          +        if (react[1] >= REACT && topReact < react[1] / 4 && !bottomBlank && litWatch == 0 && !pressLit)
+          +          want = true;
+          +        else if (react[0] >= REACT && react[1] < react[0] / 4 && !cursorMove)
           +          want = false;
-          +          watch = afterPress = 0;
+          +        else
+          +          reacted = false;
+          +
+          +        if (reacted)
+          +        {
+          +          decided = followed = true;
+          +          watch = 0;
           +        }
           +      }
+          +      burst = 0;
+          +    }
+          +    else if (hold == 0)
+          +    {
+          +      // Something appearing on the bottom screen: a short burst of change there while the top one is calm,
+          +      // after the bottom one was calm (compared to the burst), counted once it's calm again for a few frames
+          +      // (changing no more than it did right before)
+          +      if (appearExcess > 0 || burst > 0)
+          +      {
+          +        if (burst == 0)
+          +        {
+          +          calmBefore = recent;
+          +          changeBefore = *std::max_element(lastChange, lastChange + 8);
+          +          blankBefore = (sinceBlank[1] <= BLANK_AFTER);
+          +          topBlankSeen = false;
+          +        }
+          +        burst++;
+          +        topBlankSeen |= (sinceBlank[0] <= BLANK_AFTER);
+          +        calmFor = (appearExcess > 0 || moved[1] > changeBefore + NOISE * 2) ? 0 : calmFor + 1;
+          +        burstSum[0] += excess[0];
+          +        burstSum[1] += appearExcess;
+          +        int frames = burst - calmFor;
+          +        if (frames > BURST_FRAMES)
+          +        {
+          +          // Too long for something appearing (like a new moving background): start over
+          +          burst = 0;
+          +        }
+          +        else if (calmFor == CALM_AFTER)
+          +        {
+          +          if (burstSum[1] > APPEAR && burstSum[0] < burstSum[1] / 4 && calmBefore < burstSum[1] / frames * CALM &&
+          +              !blankBefore && !topBlankSeen && !bottomBlank)
+          +            decided = followed = true, want = true;
+          +          burst = 0;
+          +        }
+          +      }
+          +      if (burst == 0)
+          +        burstSum[0] = burstSum[1] = calmFor = 0;
           +
-          +      // Go back to the top screen right away when it lights up again after dimming (like a menu on the bottom closing)
-          +      if (lit && bottom && mainTop)
+          +      // The top screen busy for a while (changing a lot overall, not just in new places) with the bottom one
+          +      // much calmer
+          +      busy = (busyExcess > BUSY && excess[1] < busyExcess / 4) ? busy + 1 : 0;
+          +      if (busy >= BUSY_FRAMES)
+          +        decided = true, want = false;
+          +    }
+          +
+          +    // After a press with the bottom screen in the main spot, follow the action on to the top one if the bottom one
+          +    // goes quiet while the top one keeps doing something new (like text coming up there once a move is picked)
+          +    if (afterPress > 0)
+          +    {
+          +      afterPress--;
+          +      // Count even a little change in places on the top screen that usually stay still (like text coming up a
+          +      // letter at a time, which is less than the usual noise)
+          +      float usualStill = std::max(stillQuick[0].most, stillSlow[0].most);
+          +      topHits = (topHits << 1) | (movedStill[0] > usualStill + LITTLE || excess[0] > 0);
+          +      bottomQuiet = (bottomQuiet << 1) | (excess[1] > 0);
+          +      int hits = 0, noisy = 0;
+          +      for (int i = 0; i < QUIET_FRAMES; i++)
+          +      {
+          +        hits += (topHits >> i) & 1;
+          +        noisy += (bottomQuiet >> i) & 1;
+          +      }
+          +      int since = AFTER_FRAMES - afterPress; // frames since the press
+          +      if (bottom && mainTop && age >= WARMUP_FRAMES && since >= QUIET_FRAMES && noisy <= 1 && hits >= QUIET_FRAMES / 2 &&
+          +          !cursorMove)
           +      {
           +        decided = true;
           +        want = false;
           +        watch = afterPress = 0;
           +      }
+          +    }
           +
-          +      // Go back to the top screen once the bottom one looks like it did before following the action to it: in the
-          +      // places that were still then, after enough of them changed, nearly all are the same again for a few frames
-          +      if (bottom && homeSet && mainTop)
-          +      {
-          +        int diff = 0;
-          +        for (int i = 0; i < SAMPLES; i++)
-          +          diff += ((homeStill[i / 64] >> (i % 64)) & 1) && bottomSamples[i] != home[i];
-          +        peakDiff = std::max(peakDiff, diff);
-          +        bool back = (peakDiff >= std::max(32, int(homeCount * HOME_CHANGE)) && diff <= peakDiff / 16);
-          +        homeFor = back ? homeFor + 1 : 0;
-          +        if (homeFor >= HOME_FRAMES)
-          +        {
-          +          decided = backHome = true;
-          +          want = false;
-          +          watch = 0;
-          +        }
-          +      }
+          +    // Go back to the top screen right away when it lights up again after dimming (like a menu on the bottom closing),
+          +    // or when it lights up after a press (even if it wasn't seen dimming, like when it came back from black dimmed)
+          +    bool pressLight = afterPress > 0 && topFade && fadeDirection[0] > 0 && sinceBlank[0] > BLANK_AFTER;
+          +    if ((lit || pressLight) && bottom && mainTop)
+          +    {
+          +      decided = true;
+          +      want = false;
+          +      watch = afterPress = 0;
+          +    }
           +
-          +      // Don't stay on the bottom screen while it's blank and the top one isn't, like after the bottom turned off;
-          +      // after both went blank (like leaving a menu's page), give the bottom a while to come back after the top
-          +      blankFor = (bottom && mainTop && bottomBlank && !topBlank && sinceBlank[0] > BLACKOUT_FRAMES) ? blankFor + 1 : 0;
-          +      if (blankFor >= BLANK_FRAMES)
+          +    // Go back to the top screen once the bottom one looks like it did before following the action to it: in the
+          +    // places that were still then, after enough of them changed, nearly all are the same again for a few frames
+          +    if (bottom && homeSet && mainTop)
+          +    {
+          +      int diff = 0;
+          +      for (int i = 0; i < SAMPLES; i++)
+          +        diff += ((homeStill[i / 64] >> (i % 64)) & 1) && bottomSamples[i] != home[i];
+          +      peakDiff = std::max(peakDiff, diff);
+          +      bool back = (peakDiff >= std::max(32, int(homeCount * HOME_CHANGE)) && diff <= peakDiff / 16);
+          +      homeFor = back ? homeFor + 1 : 0;
+          +      if (homeFor >= HOME_FRAMES)
           +      {
-          +        decided = true;
+          +        decided = backHome = true;
           +        want = false;
           +        watch = 0;
           +      }
+          +    }
           +
-          +      // Remember how the bottom screen looks while it's calm (and not blank), and which places on it are still, for
-          +      // knowing when it looks like that again; not while watching a press or a burst, which might change it
-          +      calmFrames = (excess[1] > 0) ? 0 : calmFrames + 1;
-          +      if (calmFrames >= PICTURE_CALM && !bottomBlank && watch == 0 && burst == 0 && age > 0)
+          +    // Don't stay on the bottom screen while it's blank and the top one isn't, like after the bottom turned off;
+          +    // after both went blank (like leaving a menu's page), give the bottom a while to come back after the top
+          +    blankFor = (bottom && mainTop && bottomBlank && !topBlank && sinceBlank[0] > BLACKOUT_FRAMES) ? blankFor + 1 : 0;
+          +    if (blankFor >= BLANK_FRAMES)
+          +    {
+          +      decided = true;
+          +      want = false;
+          +      watch = 0;
+          +    }
+          +
+          +    // Remember how the bottom screen looks while it's calm (and not blank or fading), and which places on it are still,
+          +    // for knowing when it looks like that again; not while watching a press or a burst, which might change it
+          +    calmFrames = (excess[1] > 0 || fading[1]) ? 0 : calmFrames + 1;
+          +    if (calmFrames >= PICTURE_CALM && !bottomBlank && watch == 0 && burst == 0 && age > 0)
+          +    {
+          +      memcpy(picture, bottomSamples, sizeof(picture));
+          +      memset(pictureStill, 0, sizeof(pictureStill));
+          +      pictureCount = 0;
+          +      for (int i = 0; i < SAMPLES; i++)
           +      {
-          +        memcpy(picture, bottomSamples, sizeof(picture));
-          +        memset(pictureStill, 0, sizeof(pictureStill));
-          +        pictureCount = 0;
-          +        for (int i = 0; i < SAMPLES; i++)
+          +        if (bottomChanges[i] & 0xFFFF) continue; // changed in the last 16 frames
+          +        pictureStill[i / 64] |= (uint64_t)1 << (i % 64);
+          +        pictureCount++;
+          +      }
+          +      pictureSet = true;
+          +    }
+          +
+          +    // The same for the top screen, with whether it was dimmed then
+          +    topCalmFrames = (excess[0] > 0 || fading[0]) ? 0 : topCalmFrames + 1;
+          +    if (topCalmFrames >= PICTURE_CALM && !topBlank && watch == 0 && age > 0)
+          +    {
+          +      memcpy(topPicture, topSamples, sizeof(topPicture));
+          +      memset(topPictureStill, 0, sizeof(topPictureStill));
+          +      for (int i = 0; i < SAMPLES; i++)
+          +        if (!(topChanges[i] & 0xFFFF))
+          +          topPictureStill[i / 64] |= (uint64_t)1 << (i % 64);
+          +      topPictureSet = true;
+          +      topPictureDimmed = dimmed;
+          +    }
+          +
+          +    // Both screens going blank (like going into a menu's page, or out of one): remember how they looked before, which
+          +    // screen was in the main spot then, and what was known about it (how the bottom looked before following the action
+          +    // to it, and whether the top was dimmed)
+          +    if (bothBlank && !wasBothBlank && topPictureSet && pictureSet)
+          +    {
+          +      Scene &sc = scenes[sceneNext];
+          +      sceneNext = (sceneNext + 1) % SCENES;
+          +      sc.used = true;
+          +      sc.bottom = bottom;
+          +      sc.dimmed = topPictureDimmed;
+          +      sc.topCount = keepScene(sc.top, sc.topStill, topPicture, topPictureStill);
+          +      sc.botCount = keepScene(sc.bot, sc.botStill, picture, pictureStill);
+          +      sc.homeSet = bottom && homeSet;
+          +      if (sc.homeSet)
+          +      {
+          +        memcpy(sc.home, home, sizeof(sc.home));
+          +        memcpy(sc.homeStill, homeStill, sizeof(sc.homeStill));
+          +        sc.homeCount = homeCount;
+          +      }
+          +    }
+          +    wasBothBlank = bothBlank;
+          +
+          +    // When they come back, look for them looking like they did before one of those times (the newest first), until
+          +    // they're calm or for a while; then show the same screen as then. Otherwise do what the main picture did meanwhile
+          +    if (bothBlank)
+          +    {
+          +      sceneWatch = SCENE_FRAMES;
+          +      sceneCalm = 0;
+          +    }
+          +    else if (sceneWatch > 0 && decided)
+          +    {
+          +      sceneWatch = 0; // something else decided
+          +      mainHeld = false;
+          +    }
+          +    else if (sceneWatch > 0)
+          +    {
+          +      for (int k = 1; k <= SCENES && !restored; k++)
+          +      {
+          +        const Scene &sc = scenes[(sceneNext - k + SCENES) % SCENES];
+          +        if (sc.used && sameScene(sc.top, sc.topStill, sc.topCount, topSamples) &&
+          +            sameScene(sc.bot, sc.botStill, sc.botCount, bottomSamples))
+          +          restored = &sc;
+          +      }
+          +      bool calm = !topBlank && !bottomBlank && excess[0] <= 0 && excess[1] <= 0 && fade[0] < FADE_SHARE &&
+          +                  fade[1] < FADE_SHARE;
+          +      sceneCalm = calm ? sceneCalm + 1 : 0;
+          +      if (restored)
+          +      {
+          +        decided = true;
+          +        want = restored->bottom;
+          +        sceneWatch = 0;
+          +        mainHeld = false;
+          +      }
+          +      else if (sceneCalm >= 2 || --sceneWatch == 0)
+          +      {
+          +        sceneWatch = 0;
+          +        if (mainHeld && !mainTop)
+          +          mainHeld = false; // moved back meanwhile
+          +        if (mainHeld)
           +        {
-          +          if (bottomChanges[i] & 0xFFFF) continue; // changed in the last 16 frames
-          +          pictureStill[i / 64] |= (uint64_t)1 << (i % 64);
-          +          pictureCount++;
+          +          decided = true;
+          +          want = false;
+          +          mainHeld = false;
           +        }
-          +        pictureSet = true;
           +      }
+          +    }
           +
-          +      // Learn what each screen usually does (not from the first frame, which is compared with nothing)
-          +      recent = recent * 0.9f + appearExcess * 0.1f;
-          +      lastChange[lastPos] = moved[1];
-          +      lastPos = (lastPos + 1) % 8;
-          +      for (int s = 0; s < 2 && age > 0; s++)
-          +      {
-          +        quick[s].add(moved[s]);
-          +        slow[s].add(moved[s]);
-          +        stillQuick[s].add(movedStill[s]);
-          +        stillSlow[s].add(movedStill[s]);
-          +      }
-          +      if (age > 0)
-          +      {
-          +        settledQuick.add(settled[1]);
-          +        settledSlow.add(settled[1]);
-          +      }
+          +    // Learn what each screen usually does (not from the first frame, which is compared with nothing)
+          +    recent = recent * 0.9f + appearExcess * 0.1f;
+          +    lastChange[lastPos] = moved[1];
+          +    lastPos = (lastPos + 1) % 8;
+          +    for (int s = 0; s < 2 && age > 0; s++)
+          +    {
+          +      quick[s].add(moved[s]);
+          +      slow[s].add(moved[s]);
+          +      stillQuick[s].add(movedStill[s]);
+          +      stillSlow[s].add(movedStill[s]);
+          +    }
+          +    if (age > 0)
+          +    {
+          +      settledQuick.add(settled[1]);
+          +      settledSlow.add(settled[1]);
           +    }
           +
           +    if (age < WARMUP_FRAMES)
@@ -3551,6 +3533,21 @@ jobs:
           +      if (backHome)
           +        hold = 0;
           +    }
+          +
+          +    // Back to how the screens looked before going black: what was known about them then holds again
+          +    if (restored)
+          +    {
+          +      dimmed = restored->dimmed;
+          +      dimming = false;
+          +      homeSet = bottom && restored->homeSet;
+          +      if (homeSet)
+          +      {
+          +        memcpy(home, restored->home, sizeof(home));
+          +        memcpy(homeStill, restored->homeStill, sizeof(homeStill));
+          +        homeCount = restored->homeCount;
+          +        peakDiff = homeFor = 0;
+          +      }
+          +    }
           +    return bottom;
           +  }
           +
@@ -3558,6 +3555,45 @@ jobs:
           +  bool justSwitched() const { return switched; }
           +
           +private:
+          +  // How the screens looked before both went blank
+          +  struct Scene
+          +  {
+          +    bool used = false;
+          +    bool bottom = false; // whether the bottom screen was in the main spot
+          +    bool dimmed = false; // whether the top screen was dimmed
+          +    bool homeSet = false; // whether how the bottom screen looked before following the action to it was known
+          +    int topCount = 0, botCount = 0, homeCount = 0;
+          +    uint32_t top[SAMPLES] = {}, bot[SAMPLES] = {}, home[SAMPLES] = {};
+          +    uint64_t topStill[SAMPLES / 64] = {}, botStill[SAMPLES / 64] = {}, homeStill[SAMPLES / 64] = {};
+          +  };
+          +
+          +  // Keep a screen's picture for a scene, in its still places that aren't black (black being what a fade goes to,
+          +  // which would look the same partway through one); returns how many places that is
+          +  static int keepScene(uint32_t *to, uint64_t *toStill, const uint32_t *from, const uint64_t *fromStill)
+          +  {
+          +    int count = 0;
+          +    memcpy(to, from, SAMPLES * sizeof(uint32_t));
+          +    memset(toStill, 0, SAMPLES / 64 * sizeof(uint64_t));
+          +    for (int i = 0; i < SAMPLES; i++)
+          +    {
+          +      if (!((fromStill[i / 64] >> (i % 64)) & 1) || (from[i] & 0x3FFFF) == 0) continue;
+          +      toStill[i / 64] |= (uint64_t)1 << (i % 64);
+          +      count++;
+          +    }
+          +    return count;
+          +  }
+          +
+          +  // Whether a screen looks like a scene's picture of it again, in enough of its places
+          +  static bool sameScene(const uint32_t *picture, const uint64_t *still, int count, const uint32_t *now)
+          +  {
+          +    if (count < SAMPLES / 8)
+          +      return false;
+          +    int same = 0;
+          +    for (int i = 0; i < SAMPLES; i++)
+          +      same += ((still[i / 64] >> (i % 64)) & 1) && now[i] == picture[i];
+          +    return same >= count * SCENE_SAME;
+          +  }
+          +
           +  // The most a screen usually changes in a frame: the middle one of the highest changes in each of the last few
           +  // groups of frames
           +  template <int FRAMES, int GROUPS>
@@ -3582,6 +3618,7 @@ jobs:
           +    }
           +  };
           +
+          +  bool fresh = true; // not updated since it was made
           +  bool bottom = false, switched = false, lastMainTop = true;
           +  bool blankBefore = false, topBlankSeen = false, pictureSet = false, homeSet = false;
           +  int sinceBlank[2] = { 1000, 1000 }; // frames since each screen was blank
@@ -3590,6 +3627,19 @@ jobs:
           +  bool dimming = false, dimmed = false; // whether the top screen is getting darker, or stays dimmed
           +  bool pressDim = false; // whether the top screen got darker since the last button press
           +  bool pressLit = false; // whether the top screen got brighter since the last button press (not coming from blank)
+          +  uint32_t pressPicture[SAMPLES] = {}; // the bottom screen's sampled pixels at the last button press
+          +  uint64_t pressStill[SAMPLES / 64] = {}; // which of them were still then
+          +  int pressCount = 0; // how many
+          +  float pressBottom = 0; // how much the bottom screen changed beyond usual since the press
+          +  uint32_t topPicture[SAMPLES] = {}; // the top screen's sampled pixels when calm
+          +  uint64_t topPictureStill[SAMPLES / 64] = {}; // which of them were still then
+          +  int topCalmFrames = 0;
+          +  bool topPictureSet = false, topPictureDimmed = false;
+          +  Scene scenes[SCENES]; // how the screens looked the last few times before both went blank
+          +  int sceneNext = 0; // where the next one goes
+          +  int sceneWatch = 0, sceneCalm = 0; // frames left to look for one after both screens were blank, and calm frames
+          +  bool wasBothBlank = false;
+          +  bool mainHeld = false; // whether the main picture moved to the top screen while that's being worked out
           +  uint32_t topHits = 0, bottomQuiet = 0; // whether each screen did something new, for each of the last frames
           +  uint32_t picture[SAMPLES] = {}, home[SAMPLES] = {}; // the bottom screen's sampled pixels when calm, and before following
           +  uint64_t pictureStill[SAMPLES / 64] = {}, homeStill[SAMPLES / 64] = {}; // which of them were still then
@@ -3828,7 +3878,7 @@ jobs:
           +  }
           +};
           diff --git a/src/libretro/libretro.cpp b/src/libretro/libretro.cpp
-          index 68f70b0..65c4f60 100644
+          index 68f70b0..ae9c1db 100644
           --- a/src/libretro/libretro.cpp
           +++ b/src/libretro/libretro.cpp
           @@ -1,5 +1,7 @@
@@ -3855,7 +3905,7 @@ jobs:
            static bool swapScreens;
            static bool screenTouched;
            
-          +static int autoSwapMode = 0; // Auto Swap Screens: 0 off, 1 follow the action, 2 follow the main (3D) screen only
+          +static bool autoSwapOn = false; // Auto Swap Screens
           +static int gameKeys = 0, lastGameKeys = 0; // DS buttons the game got this frame and the frame before
           +static AutoSwap autoSwapper;
           +static AudioEq audioEq;
@@ -3907,7 +3957,7 @@ jobs:
            
            static int touchX = 0;
            static int touchY = 0;
-          @@ -291,7 +341,18 @@ static void initConfig()
+          @@ -291,7 +341,17 @@ static void initConfig()
                { "noods_arm7Hle", "ARM7 HLE; disabled|enabled" },
                { "noods_threaded2D", "Threaded 2D; enabled|disabled" },
                { "noods_threaded3D", "Threaded 3D; 1 Thread|2 Threads|3 Threads|4 Threads|Disabled" },
@@ -3920,24 +3970,23 @@ jobs:
           +    { "noods_eqTreble", "Audio EQ Treble; 0 dB|+2 dB|+4 dB|+6 dB|+8 dB|+10 dB|+12 dB|-12 dB|-10 dB|-8 dB|-6 dB|-4 dB|-2 dB" },
           +    { "noods_ffFrameskip", "Fast-Forward Frameskip; 60 fps|30 fps|20 fps|15 fps|disabled" },
           +    { "noods_widescreen", "Widescreen Cheat Mode; disabled|enabled" },
-          +    { "noods_wsDebug", "Widescreen Debug Info (temporary); disabled|enabled" },
           +#ifdef NOODS_TV_SCREEN
           +    { "noods_tvTopScreen", "TV Shows Top Screen (experimental); disabled|enabled" },
           +#endif
                { "noods_screenArrangement", "Screen Arrangement; Automatic|Vertical|Horizontal|Single Screen" },
                { "noods_screenRotation", "Screen Rotation; Normal|Rotated Left|Rotated Right" },
                { "noods_screenSizing", "Screen Sizing; Even|Enlarge Top|Enlarge Bottom" },
-          @@ -303,6 +364,9 @@ static void initConfig()
+          @@ -303,6 +363,9 @@ static void initConfig()
                { "noods_emulateAudio", "Emulate Audio; enabled|disabled" },
                { "noods_audio16Bit", "Audio 16Bit; enabled|disabled" },
                { "noods_swapScreenMode", "Swap Screen Mode; Toggle|Hold" },
-          +    { "noods_autoSwap", "Auto Swap Screens; disabled|enabled|3D screen only" },
+          +    { "noods_autoSwap", "Auto Swap Screens; disabled|enabled" },
           +    { "noods_partyEvoButton", "Party Evolutions Button (Pokemon B/W); L3|R3|L2|disabled" },
           +    { "noods_partyEvoMode", "Party Evolutions Button Mode; Hold|Toggle" },
                { "noods_touchMode", "Touch Mode; Auto|Pointer|Joystick|None" },
                { "noods_touchCursor", "Show Touch Cursor; enabled|disabled" },
                { "noods_cursorTimeout", "Hide Cursor Timeout; 3 Seconds|5 Seconds|10 Seconds|15 Seconds|20 Seconds|Never Hide" },
-          @@ -331,7 +395,58 @@ static void updateConfig()
+          @@ -331,7 +394,57 @@ static void updateConfig()
              Settings::arm7Hle = fetchVariableBool("noods_arm7Hle", false);
              Settings::threaded2D = fetchVariableBool("noods_threaded2D", true);
              Settings::threaded3D = fetchVariableEnum("noods_threaded3D", {"Disabled", "1 Thread", "2 Threads", "3 Threads", "4 Threads"}, 1);
@@ -3990,19 +4039,17 @@ jobs:
           +    ffFrameskipFps = std::max(atoi(ffFrameskip.c_str()), 0);
           +  }
           +  widescreenOption = fetchVariableBool("noods_widescreen", false);
-          +  Gpu3D::wsDebug = fetchVariableBool("noods_wsDebug", false);
           +#ifdef NOODS_TV_SCREEN
           +  tvOption = fetchVariableBool("noods_tvTopScreen", false);
           +#endif
              Settings::screenFilter = fetchVariableEnum("noods_screenFilter", {"Nearest", "Upscaled", "Linear"});
              Settings::screenGhost = fetchVariableBool("noods_screenGhost", false);
              Settings::emulateAudio = fetchVariableBool("noods_emulateAudio", true);
-          @@ -345,6 +460,14 @@ static void updateConfig()
+          @@ -345,6 +458,13 @@ static void updateConfig()
              screenPosition = fetchVariableEnum("noods_screenPosition", {"Center", "Start", "End"});
            
              screenSwapMode = fetchVariable("noods_swapScreenMode", "Toggle");
-          +  std::string autoSwapValue = fetchVariable("noods_autoSwap", "disabled");
-          +  autoSwapMode = (autoSwapValue == "enabled") ? 1 : (autoSwapValue == "3D screen only") ? 2 : 0;
+          +  autoSwapOn = fetchVariableBool("noods_autoSwap", false);
           +  {
           +    static const int buttons[] = { RETRO_DEVICE_ID_JOYPAD_L3, RETRO_DEVICE_ID_JOYPAD_R3, RETRO_DEVICE_ID_JOYPAD_L2, -1 };
           +    int button = fetchVariableEnum("noods_partyEvoButton", {"L3", "R3", "L2", "disabled"});
@@ -4012,7 +4059,7 @@ jobs:
              touchMode = fetchVariable("noods_touchMode", "Auto");
              showTouchCursor = fetchVariableBool("noods_touchCursor", true);
              cursorTimeout = fetchVariableInt("noods_cursorTimeout", 3);
-          @@ -356,17 +479,69 @@ static void updateConfig()
+          @@ -356,17 +476,69 @@ static void updateConfig()
              envCallback(RETRO_ENVIRONMENT_SET_ROTATION, &screenRotation);
            }
            
@@ -4084,7 +4131,7 @@ jobs:
              ScreenLayout::screenRotation = rotationMap[0];
              ScreenLayout::screenPosition = positionMap[ScreenLayout::screenArrangement][screenPosition];
              ScreenLayout::screenPosition = viewPositionMap[screenRotation][ScreenLayout::screenPosition];
-          @@ -375,7 +550,10 @@ static void updateScreenLayout()
+          @@ -375,7 +547,10 @@ static void updateScreenLayout()
            
              if (ScreenLayout::screenSizing && ScreenLayout::screenArrangement == 2)
              {
@@ -4096,7 +4143,7 @@ jobs:
                screenHeight = layout.minHeight * 2;
              }
            
-          @@ -394,13 +572,13 @@ static void updateScreenLayout()
+          @@ -394,13 +569,13 @@ static void updateScreenLayout()
                layout.minHeight = layout.winHeight;
              }
            
@@ -4112,7 +4159,7 @@ jobs:
              ScreenLayout::screenRotation = rotationMap[screenRotation];
              ScreenLayout::screenPosition = touchPositionMap[screenRotation][ScreenLayout::screenPosition];
            
-          @@ -415,16 +593,14 @@ static void updateScreenLayout()
+          @@ -415,16 +590,14 @@ static void updateScreenLayout()
                touch.minHeight = touch.winHeight;
              }
            
@@ -4134,7 +4181,7 @@ jobs:
            }
            
            static void checkConfigVariables()
-          @@ -462,6 +638,132 @@ static void updateScreenState()
+          @@ -462,6 +635,133 @@ static void updateScreenState()
              renderGbaScreen = gbaModeEnabled && ScreenLayout::gbaCrop;
              renderTopScreen = !renderGbaScreen && (!singleScreen || screenSizing <= 1);
              renderBotScreen = !renderGbaScreen && (!singleScreen || screenSizing == 2);
@@ -4210,10 +4257,10 @@ jobs:
           +  PartyEvo::drawPanel(videoBuffer.data(), layout.minWidth * scale, x, y, w, h, fontScale, lines);
           +}
           +
-          +// Auto Swap Screens (see auto_swap.h): follow the screen with the main picture, and with "enabled", where the action is
+          +// Auto Swap Screens (see auto_swap.h): follow the screen with the main picture, and where the action is
           +static void updateAutoSwap()
           +{
-          +  if (!autoSwapMode || tvMode || core->gbaMode)
+          +  if (!autoSwapOn || tvMode || core->gbaMode)
           +  {
           +    autoSwap = false;
           +    autoSwapper.reset();
@@ -4235,8 +4282,9 @@ jobs:
           +  float fade[2] = { core->gpu.getScreenFade(0), core->gpu.getScreenFade(1) };
           +  int fadeDirection[2] = { core->gpu.getScreenFadeDirection(0), core->gpu.getScreenFadeDirection(1) };
           +  bool mainTop = core->gpu.readPowCnt1() & BIT(15);
-          +  autoSwap = autoSwapper.update(change, still, settled, blank, fade, fadeDirection, core->gpu.getScreenSamples(1),
-          +                                core->gpu.getSampleChanges(1), gameKeys & ~lastGameKeys, mainTop, autoSwapMode == 1);
+          +  autoSwap = autoSwapper.update(change, still, settled, blank, fade, fadeDirection, core->gpu.getScreenSamples(0),
+          +                                core->gpu.getSampleChanges(0), core->gpu.getScreenSamples(1), core->gpu.getSampleChanges(1),
+          +                                gameKeys & ~lastGameKeys, mainTop);
           +  lastGameKeys = gameKeys;
           +
           +  // Show the new screen even if the swap button was used to see the other one
@@ -4267,7 +4315,7 @@ jobs:
            }
            
            static void drawCursor(uint32_t *dst, int x, int y, int dx, int dy, int dw, int dh, int stride, int scale = 1, int size = 2)
-          @@ -488,8 +790,10 @@ static void drawCursor(uint32_t *dst, int x, int y, int dx, int dy, int dw, int
+          @@ -488,8 +788,10 @@ static void drawCursor(uint32_t *dst, int x, int y, int dx, int dy, int dw, int
              }
            }
            
@@ -4279,7 +4327,7 @@ jobs:
              int scaleX = dw / sw;
              int scaleY = dh / sh;
            
-          @@ -499,7 +803,7 @@ static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int
+          @@ -499,7 +801,7 @@ static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int
            
                for (int y = 0; y < sh; ++y)
                {
@@ -4288,7 +4336,7 @@ jobs:
                  uint32_t *dstRow = dst + (dy + y * scaleY) * stride + dx;
                  uint32_t *newRow = dstRow;
            
-          @@ -513,7 +817,7 @@ static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int
+          @@ -513,7 +815,7 @@ static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int
                    memcpy(dstRow + cy * stride, dstRow, rowBytes);
                }
              }
@@ -4297,7 +4345,7 @@ jobs:
              {
                int pixels = dw * dh * sizeof(uint32_t);
                int offset = dy * stride + dx;
-          @@ -526,7 +830,7 @@ static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int
+          @@ -526,7 +828,7 @@ static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int
            
                for (int y = 0; y < dh; ++y)
                {
@@ -4306,7 +4354,7 @@ jobs:
                  int dstY = (dy + y) * stride + dx;
            
                  memcpy(dst + dstY, src + srcY, rowSize);
-          @@ -534,22 +838,192 @@ static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int
+          @@ -534,22 +836,192 @@ static void copyScreen(uint32_t *src, uint32_t *dst, int sw, int sh, int dx, int
              }
            }
            
@@ -4317,10 +4365,7 @@ jobs:
           +// second of real time (never more than the display refresh rate). Emulation still runs
           +// every frame. Uses RETRO_ENVIRONMENT_GET_FASTFORWARDING (RetroArch 1.9+).
           +static bool ffShouldSkipNextFrame()
-           {
-          -  bool shift = Settings::highRes3D || Settings::screenFilter == 1;
-          -  auto width = layout.minWidth << shift;
-          -  auto height = layout.minHeight << shift;
+          +{
           +  static bool active = false;
           +  static std::chrono::steady_clock::time_point lastDraw;
           +  static std::chrono::steady_clock::duration period;
@@ -4333,9 +4378,7 @@ jobs:
           +    active = false;
           +    return false;
           +  }
-           
-          -  static uint32_t buffer[256 * 192 * 8];
-          -  core->gpu.getFrame(buffer, renderGbaScreen);
+          +
           +  auto now = std::chrono::steady_clock::now();
           +
           +  if (!active)
@@ -4391,10 +4434,15 @@ jobs:
           +
           +static void updateDynamicRes(bool drawn, std::chrono::steady_clock::duration runTime,
           +  std::chrono::steady_clock::duration period)
-          +{
+           {
+          -  bool shift = Settings::highRes3D || Settings::screenFilter == 1;
+          -  auto width = layout.minWidth << shift;
+          -  auto height = layout.minHeight << shift;
           +  if (!dynamicResActive() || core->gbaMode)
           +    return;
-          +
+           
+          -  static uint32_t buffer[256 * 192 * 8];
+          -  core->gpu.getFrame(buffer, renderGbaScreen);
           +  // Fast-forward frames don't say anything about normal speed, so start measuring again after it
           +  bool fastForwarding = false;
           +  if (envCallback(RETRO_ENVIRONMENT_GET_FASTFORWARDING, &fastForwarding) && fastForwarding)
@@ -4508,7 +4556,7 @@ jobs:
                  width
                );
              }
-          @@ -558,51 +1032,85 @@ static void renderVideo()
+          @@ -558,51 +1030,85 @@ static void renderVideo()
              {
                copyScreen(
                  &buffer[0], videoBuffer.data(),
@@ -4616,7 +4664,7 @@ jobs:
            }
            
            static void openMicrophone()
-          @@ -690,6 +1198,9 @@ static bool createCore(std::string ndsRom = "", std::string gbaRom = "")
+          @@ -690,6 +1196,9 @@ static bool createCore(std::string ndsRom = "", std::string gbaRom = "")
                if (gbaRom != "") Settings::savePath = getSaveFilePath(gbaRom);
            
                core = new Core(ndsRom, gbaRom);
@@ -4626,7 +4674,7 @@ jobs:
                return true;
              }
              catch (CoreError e)
-          @@ -720,12 +1231,12 @@ void retro_get_system_av_info(retro_system_av_info* info)
+          @@ -720,12 +1229,12 @@ void retro_get_system_av_info(retro_system_av_info* info)
              info->geometry.base_width = layout.minWidth;
              info->geometry.base_height = layout.minHeight;
            
@@ -4642,7 +4690,7 @@ jobs:
            }
            
            void retro_set_environment(retro_environment_t cb)
-          @@ -793,6 +1304,9 @@ void retro_init(void)
+          @@ -793,6 +1302,9 @@ void retro_init(void)
              enum retro_pixel_format xrgb888 = RETRO_PIXEL_FORMAT_XRGB8888;
              envCallback(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &xrgb888);
            
@@ -4652,7 +4700,7 @@ jobs:
              micInterface.interface_version = RETRO_MICROPHONE_INTERFACE_VERSION;
              micAvailable = envCallback(RETRO_ENVIRONMENT_GET_MICROPHONE_INTERFACE, &micInterface);
            
-          @@ -829,6 +1343,8 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info* info,
+          @@ -829,6 +1341,8 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info* info,
              if (createCore(ndsPath, gbaPath))
              {
                gbaModeEnabled = core->gbaMode;
@@ -4661,7 +4709,7 @@ jobs:
            
                updateScreenLayout();
                updateScreenState();
-          @@ -855,6 +1371,9 @@ bool retro_load_game(const struct retro_game_info* info)
+          @@ -855,6 +1369,9 @@ bool retro_load_game(const struct retro_game_info* info)
            
            void retro_unload_game(void)
            {
@@ -4671,7 +4719,7 @@ jobs:
              if (core)
              {
                core->cartridgeNds.writeSave();
-          @@ -883,13 +1402,28 @@ void retro_run(void)
+          @@ -883,13 +1400,28 @@ void retro_run(void)
              updateScreenState();
              updateCursorState();
              inputPollCallback();
@@ -4701,7 +4749,7 @@ jobs:
              }
            
              if (micInputMode != "Silence")
-          @@ -921,23 +1455,28 @@ void retro_run(void)
+          @@ -921,24 +1453,17 @@ void retro_run(void)
            
                if (screenSwapped != swapPressed)
                {
@@ -4724,25 +4772,14 @@ jobs:
            
                  screenSwapped = swapPressed;
           -      updateScreenState();
-          +    }
+               }
           +
           +    updateAutoSwap();
           +    applyScreenSwap();
-          +  }
-          +
-          +  // Widescreen debug info (temporary): show each new line for a few seconds, and log it
-          +  static uint32_t lastWsDebug = 0;
-          +  if (Gpu3D::wsDebug && core->gpu3D.getWsDebugCount() != lastWsDebug)
-          +  {
-          +    lastWsDebug = core->gpu3D.getWsDebugCount();
-          +    for (int i = 0; i < core->gpu3D.getWsDebugLines(); i++)
-          +    {
-          +      showMessage(core->gpu3D.getWsDebug(i), 6000);
-          +      if (logCallback) logCallback(RETRO_LOG_INFO, "%s\n", core->gpu3D.getWsDebug(i));
-               }
              }
            
-          @@ -958,25 +1497,35 @@ void retro_run(void)
+             if (renderBotScreen)
+          @@ -958,25 +1483,35 @@ void retro_run(void)
                  bool inScreenX = newX >= touch.botX && newX <= touch.botX + touch.botWidth;
                  bool inScreenY = newY >= touch.botY && newY <= touch.botY + touch.botHeight;
            
@@ -4781,7 +4818,7 @@ jobs:
                  auto speedY = (touch.botHeight / 40.0);
            
                  float moveX = getAxisState(RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X);
-          @@ -1004,8 +1553,17 @@ void retro_run(void)
+          @@ -1004,8 +1539,17 @@ void retro_run(void)
                  cursorMovedAt = std::chrono::steady_clock::now();
                }
            
@@ -4801,7 +4838,7 @@ jobs:
            
                if (touchScreen)
                {
-          @@ -1021,10 +1579,27 @@ void retro_run(void)
+          @@ -1021,10 +1565,27 @@ void retro_run(void)
                }
              }
            
@@ -4830,7 +4867,7 @@ jobs:
            }
            
            void retro_set_controller_port_device(unsigned port, unsigned device)
-          @@ -1060,7 +1635,12 @@ bool retro_unserialize(const void* data, size_t size)
+          @@ -1060,7 +1621,12 @@ bool retro_unserialize(const void* data, size_t size)
                return false;
              }
            
@@ -4844,7 +4881,7 @@ jobs:
            }
            
            unsigned retro_get_region(void)
-          @@ -1095,18 +1675,29 @@ void retro_cheat_set(unsigned index, bool enabled, const char* code)
+          @@ -1095,18 +1661,29 @@ void retro_cheat_set(unsigned index, bool enabled, const char* code)
            {
              ARCheat cheat;
            
@@ -8410,15 +8447,20 @@ jobs:
           grep -q HOME_FRAMES noods-src/src/libretro/auto_swap.h
           grep -q getScreenFade noods-src/src/gpu.h
           grep -q FADE_SHARE noods-src/src/libretro/auto_swap.h
-          grep -q noods_wsDebug noods-src/src/libretro/libretro.cpp
           grep -q isWideCaptureTexture noods-src/src/gpu.cpp
           grep -q WIDE_CAPTURE noods-src/src/gpu_3d.h
-          grep -q getWsDebugLines noods-src/src/gpu_3d.h
           grep -q findNearPolygons noods-src/src/gpu_3d.cpp
           grep -q hashProjection noods-src/src/gpu_3d.cpp
           grep -q pressDim noods-src/src/libretro/auto_swap.h
           grep -q BLACKOUT_FRAMES noods-src/src/libretro/auto_swap.h
           grep -q pressLit noods-src/src/libretro/auto_swap.h
+          grep -q sameScene noods-src/src/libretro/auto_swap.h
+          grep -q cursorMove noods-src/src/libretro/auto_swap.h
+          grep -q pressLight noods-src/src/libretro/auto_swap.h
+          grep -q darkened noods-src/src/gpu.cpp
+          if grep -q -e noods_wsDebug -e "3D screen only" noods-src/src/libretro/libretro.cpp; then
+            echo "::error::old patch: the removed options are still there"; exit 1
+          fi
 
       - name: Build the core for iOS (arm64)
         shell: bash
